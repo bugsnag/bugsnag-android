@@ -10,8 +10,11 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.mockito.ArgumentMatchers.anyString
+import org.mockito.ArgumentMatchers.eq
 import org.mockito.Mock
 import org.mockito.Mockito.mockConstruction
+import org.mockito.Mockito.never
 import org.mockito.Mockito.verify
 import org.mockito.Mockito.`when`
 import org.mockito.junit.MockitoJUnitRunner
@@ -178,18 +181,39 @@ class RemoteConfigRequestTest {
     }
 
     @Test
-    fun testParseRemoteConfig_WithNoEtag() {
-        // Given: A valid JSON response without ETag
-        val jsonResponse = """{"discardRules": []}"""
+    fun testParseRemoteConfig_WithNoEtag_IsInvalid() {
+        // Given: A valid JSON response with discard rules but no ETag
+        val jsonResponse = """{"discardRules": [{"match_type": "ALL"}]}"""
         mockConnectionWithJsonResponse(jsonResponse, null, "max-age=3600")
 
         // When: Parsing the remote config
         val result = createRequest().parseRemoteConfig(mockConnection)
 
-        // Then: The config is parsed with null tag
-        assertNotNull(result)
-        assertNull(result?.configurationTag)
-        assertEquals(0, result?.discardRules?.size)
+        // Then: The response is treated as invalid
+        assertNull(result)
+    }
+
+    @Test
+    fun testParseRemoteConfig_WithBlankEtag_IsInvalid() {
+        mockConnectionWithJsonResponse("""{"discardRules": []}""", "  ", "max-age=3600")
+        assertNull(createRequest().parseRemoteConfig(mockConnection))
+    }
+
+    @Test
+    fun testParseRemoteConfig_EmptyBodyWithNoEtag_IsInvalid() {
+        mockConnectionWithEmptyResponse(null, "max-age=3600")
+        assertNull(createRequest().parseRemoteConfig(mockConnection))
+    }
+
+    @Test
+    fun testRequestConfig_HTTP200WithNoEtag_ReturnsNull() {
+        val result = requestConfigWithMockedUrl(
+            responseCode = HttpURLConnection.HTTP_OK,
+            jsonResponse = """{"discardRules": [{"match_type": "ALL"}]}""",
+            etag = null,
+            cacheControl = "max-age=3600"
+        )
+        assertNull(result)
     }
 
     @Test
@@ -446,6 +470,35 @@ class RemoteConfigRequestTest {
     }
 
     @Test
+    fun requestConfigRenewsCachedConfigWhenHttp304HasNoEtag() {
+        // Given: an expired cached config with an ALL discard rule
+        val existingConfig = createRemoteConfig(
+            "cached-etag",
+            -1000,
+            listOf(com.bugsnag.android.DiscardRule.All)
+        )
+
+        // When: the server responds 304 Not Modified without an ETag header
+        val result = requestConfigWithMockedUrl(
+            existingConfig = existingConfig,
+            responseCode = HttpURLConnection.HTTP_NOT_MODIFIED,
+            etag = null,
+            cacheControl = "max-age=5400"
+        )
+
+        // Then: the request revalidated with the cached tag...
+        verify(mockConnection).setRequestProperty(
+            RemoteConfigRequest.HEADER_IF_NONE_MATCH,
+            existingConfig.configurationTag
+        )
+        // ...and the cached tag and rules are kept, with expiry renewed from max-age
+        assertNotNull(result)
+        assertEquals(existingConfig.configurationTag, result?.configurationTag)
+        assertEquals(existingConfig.discardRules, result?.discardRules)
+        assertExpiryWithinTolerance(result!!.configurationExpiry.time, 5400 * 1000L)
+    }
+
+    @Test
     fun requestConfigReturnsNullWhenHttp304EtagDiffersFromCachedConfig() {
         val existingConfig = createRemoteConfig("cached-etag", -1000, emptyList())
 
@@ -457,64 +510,6 @@ class RemoteConfigRequestTest {
         )
 
         assertNull(result)
-    }
-
-    // ===== Tests for HTTP 400 scenario (invalid request) =====
-
-    @Test
-    fun testInvalidRequest_EmptyConfigReturned_HTTP400() {
-        // Given: HTTP 400 response (invalid request)
-        // Server returns minimal config with no discard rules and no etag
-        mockConnectionWithEmptyResponse(null, "max-age=1800")
-
-        // When: Parsing the response (simulates 400 scenario)
-        val result = createRequest().parseRemoteConfig(mockConnection)
-
-        // Then: Empty config is returned (behavior for 400)
-        assertNotNull(result)
-        assertNull(result?.configurationTag) // No etag for invalid request
-        assertEquals(0, result?.discardRules?.size) // No discard rules
-        assertNotNull(result?.configurationExpiry) // But has expiry
-    }
-
-    @Test
-    fun testInvalidRequest_NoEtagInConfig_HTTP400() {
-        // Given: HTTP 400 response creates empty config without etag
-        mockConnectionWithEmptyResponse(null, "max-age=3600")
-
-        // When: Parsing as empty config (HTTP 400 behavior)
-        val result = createRequest().parseRemoteConfig(mockConnection)
-
-        // Then: Config has no tag (characteristic of 400 response)
-        assertNotNull(result)
-        assertNull(result?.configurationTag)
-    }
-
-    @Test
-    fun testInvalidRequest_NoDiscardRules_HTTP400() {
-        // Given: HTTP 400 response with empty body
-        mockConnectionWithEmptyResponse(null, "max-age=7200")
-
-        // When: Creating empty config (HTTP 400 behavior)
-        val result = createRequest().parseRemoteConfig(mockConnection)
-
-        // Then: Config has no discard rules
-        assertNotNull(result)
-        assertEquals(0, result?.discardRules?.size)
-    }
-
-    @Test
-    fun testInvalidRequest_UsesProvidedExpiry_HTTP400() {
-        // Given: HTTP 400 with specific cache expiry
-        val maxAge = 5400L // 90 minutes
-        mockConnectionWithEmptyResponse(null, "max-age=$maxAge")
-
-        // When: Creating empty config with expiry (HTTP 400)
-        val result = createRequest().parseRemoteConfig(mockConnection)
-
-        // Then: Expiry is set from Cache-Control header
-        assertNotNull(result)
-        assertExpiryWithinTolerance(result!!.configurationExpiry.time, maxAge * 1000)
     }
 
     @Test
@@ -534,9 +529,60 @@ class RemoteConfigRequestTest {
         assertNull(request.requestConfig())
     }
 
-    private fun createRequest(existingConfig: com.bugsnag.android.RemoteConfig? = null): RemoteConfigRequest {
+    @Test
+    fun requestConfigSendsDeviceIdHeader() {
+        requestConfigWithMockedUrl(
+            responseCode = HttpURLConnection.HTTP_OK,
+            jsonResponse = """{"discardRules": []}""",
+            cacheControl = "max-age=3600",
+            deviceId = "device-id-123"
+        )
+
+        verify(mockConnection).setRequestProperty(
+            RemoteConfigRequest.HEADER_BUGSNAG_DEVICE_ID,
+            "device-id-123"
+        )
+    }
+
+    @Test
+    fun requestConfigOmitsDeviceIdHeaderWhenUnavailable() {
+        requestConfigWithMockedUrl(
+            responseCode = HttpURLConnection.HTTP_OK,
+            jsonResponse = """{"discardRules": []}""",
+            cacheControl = "max-age=3600",
+            deviceId = null
+        )
+
+        verify(mockConnection, never()).setRequestProperty(
+            eq(RemoteConfigRequest.HEADER_BUGSNAG_DEVICE_ID),
+            anyString()
+        )
+    }
+
+    @Test
+    fun requestConfigSendsDeviceIdHeaderForHttpEndpoint() {
+        // on-premise installs may use plain http:// config endpoints
+        requestConfigWithMockedUrl(
+            responseCode = HttpURLConnection.HTTP_OK,
+            jsonResponse = """{"discardRules": []}""",
+            cacheControl = "max-age=3600",
+            deviceId = "device-id-123",
+            endpoint = "http://localhost:8080/"
+        )
+
+        verify(mockConnection).setRequestProperty(
+            RemoteConfigRequest.HEADER_BUGSNAG_DEVICE_ID,
+            "device-id-123"
+        )
+    }
+
+    private fun createRequest(
+        existingConfig: com.bugsnag.android.RemoteConfig? = null,
+        deviceId: String? = null,
+        endpoint: String = baseUrl
+    ): RemoteConfigRequest {
         return RemoteConfigRequest(
-            baseUrl,
+            endpoint,
             apiKey,
             notifier,
             appVersion,
@@ -544,16 +590,20 @@ class RemoteConfigRequestTest {
             releaseStage,
             packageName,
             existingConfig,
-            logger
+            logger,
+            deviceId = deviceId
         )
     }
 
+    @Suppress("LongParameterList")
     private fun requestConfigWithMockedUrl(
         existingConfig: com.bugsnag.android.RemoteConfig? = null,
         responseCode: Int,
         jsonResponse: String? = null,
         etag: String? = null,
-        cacheControl: String? = null
+        cacheControl: String? = null,
+        deviceId: String? = null,
+        endpoint: String = baseUrl
     ): com.bugsnag.android.RemoteConfig? {
         return mockConstruction(URL::class.java) { mockUrl, _ ->
             `when`(mockUrl.openConnection()).thenReturn(mockConnection)
@@ -570,7 +620,7 @@ class RemoteConfigRequestTest {
                 }
             }
         }.use {
-            createRequest(existingConfig).requestConfig()
+            createRequest(existingConfig, deviceId, endpoint).requestConfig()
         }.also {
             verify(mockConnection).setConnectTimeout(RemoteConfigRequest.REQUEST_TIMEOUT_MS)
             verify(mockConnection).setReadTimeout(RemoteConfigRequest.REQUEST_TIMEOUT_MS)
