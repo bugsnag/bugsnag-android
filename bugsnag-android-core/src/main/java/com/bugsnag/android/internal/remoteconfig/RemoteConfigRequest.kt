@@ -288,16 +288,25 @@ internal class RemoteConfigRequest(
         }
     }
 
+    @Suppress("ReturnCount")
     @VisibleForTesting
     internal fun parseRemoteConfig(connection: HttpURLConnection): RemoteConfig? {
-        val expiryDate = configExpiryDate(connection)
         val tag = connection.getHeaderField(HEADER_ETAG)
+
+        // A 200 without an ETag is treated as invalid: without a tag the config cannot be
+        // revalidated with If-None-Match, so it is not applied and null starts the cooldown.
+        if (tag.isNullOrBlank()) {
+            logger.w("Remote config HTTP 200 response had no usable ETag; treating as invalid and returning null")
+            return null
+        }
+
+        val expiryDate = configExpiryDate(connection)
 
         // we may receive an empty response as a valid "no specific config" value
         if (connection.contentLength == 0) {
             logger.i(
                 "Remote config response body was empty; returning empty config " +
-                    "tag=${tag ?: "<null>"} expiry=${expiryDate.time}"
+                    "tag=$tag expiry=${expiryDate.time}"
             )
             return RemoteConfig(tag, expiryDate, emptyList())
         }
@@ -313,7 +322,7 @@ internal class RemoteConfigRequest(
             // these can happen when the response is empty, but the Content-Length was not set
             logger.i(
                 "Remote config response body was empty or malformed; returning empty config " +
-                    "tag=${tag ?: "<null>"} expiry=${expiryDate.time}"
+                    "tag=$tag expiry=${expiryDate.time}"
             )
             return RemoteConfig(tag, expiryDate, emptyList())
         }
@@ -325,7 +334,7 @@ internal class RemoteConfigRequest(
         val remoteConfig = RemoteConfig.fromJsonMap(tag, expiryDate, json)
         logger.d("Fetched RemoteConfig JSON: ${String(JsonHelper.serialize(remoteConfig), Charsets.UTF_8)}")
         logger.i(
-            "Parsed remote config response tag=${tag ?: "<null>"} " +
+            "Parsed remote config response tag=$tag " +
                 "discardRules=${remoteConfig.discardRules.size} expiry=${expiryDate.time}"
         )
         return remoteConfig
