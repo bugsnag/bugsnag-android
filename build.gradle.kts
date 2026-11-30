@@ -1,3 +1,5 @@
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import org.jetbrains.kotlin.gradle.dsl.KotlinVersion
 import org.jetbrains.kotlin.gradle.tasks.KotlinCompile
 
 plugins {
@@ -24,14 +26,18 @@ allprojects {
 
 subprojects {
     tasks.withType(KotlinCompile::class.java).configureEach {
-        kotlinOptions {
-            allWarningsAsErrors = true
-            apiVersion = libs.versions.kotlin.lang.get()
-            languageVersion = libs.versions.kotlin.lang.get()
-            freeCompilerArgs += listOf(
+        compilerOptions {
+            allWarningsAsErrors.set(true)
+            apiVersion.set(KotlinVersion.fromVersion(libs.versions.kotlin.lang.get()))
+            languageVersion.set(KotlinVersion.fromVersion(libs.versions.kotlin.lang.get()))
+            jvmTarget.set(JvmTarget.fromTarget(Versions.java.toString()))
+            freeCompilerArgs.addAll(
                 "-Xno-call-assertions",
                 "-Xno-receiver-assertions",
-                "-Xno-param-assertions"
+                "-Xno-param-assertions",
+                // the SDK deliberately targets Kotlin 1.9 consumers; the 2.x compiler warns that
+                // language/api version 1.9 is deprecated, which allWarningsAsErrors would fail on
+                "-Xsuppress-version-warnings"
             )
         }
     }

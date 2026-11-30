@@ -25,6 +25,11 @@ fun Project.configureAbis(abiFilters: MutableSet<String>) {
 }
 
 fun LibraryExtension.configureRelease() {
+    // AGP 9 defaults minCompileSdk in the AAR metadata to our compileSdk, which would force
+    // every app using the SDK to compile against the same API level. Keep the AGP 8 value (1)
+    // so raising our compileSdk doesn't impose a requirement on consumers.
+    defaultConfig.aarMetadata.minCompileSdk = 1
+
     publishing {
         singleVariant("release") {
             withJavadocJar()

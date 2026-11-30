@@ -2,6 +2,10 @@
 
 ## TBD
 
+### Enhancements
+
+* Bump compileSdk to API level 37 (Android 17), and build the SDK with Android Gradle Plugin 9.5 and Gradle 9.6. Apps using the SDK do not need to change their own compileSdk.
+
 ### Bug Fixes
 
 * Corrected the warning logged when an `OnErrorCallback` throws an exception, which previously named `OnBreadcrumbCallback`. [#2464](https://github.com/bugsnag/bugsnag-android/issues/2464)
