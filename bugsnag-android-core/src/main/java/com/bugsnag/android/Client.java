@@ -881,12 +881,11 @@ public class Client implements MetadataAware, CallbackAware, UserAware, FeatureF
         populateAndNotifyAndroidEvent(event, null, null);
 
         // persist LastRunInfo so that on relaunch users can check the app crashed
-        int consecutiveLaunchCrashes = lastRunInfo == null ? 0
+        int previousLaunchCrashes = lastRunInfo == null ? 0
                 : lastRunInfo.getConsecutiveLaunchCrashes();
         boolean launching = launchCrashTracker.isLaunching();
-        if (launching) {
-            consecutiveLaunchCrashes += 1;
-        }
+        int consecutiveLaunchCrashes = LaunchCrashTracker.consecutiveLaunchCrashes(
+                previousLaunchCrashes, launching);
         LastRunInfo runInfo = new LastRunInfo(consecutiveLaunchCrashes, true, launching);
         persistRunInfo(runInfo);
 
