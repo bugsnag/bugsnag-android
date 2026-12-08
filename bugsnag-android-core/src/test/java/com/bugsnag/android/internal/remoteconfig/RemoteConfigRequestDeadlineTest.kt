@@ -5,7 +5,6 @@ import com.bugsnag.android.Notifier
 import com.bugsnag.android.RemoteConfig
 import org.junit.After
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -78,16 +77,29 @@ class RemoteConfigRequestDeadlineTest {
         }
 
         val connection = hangingConnection(stubbed = false)
+        val request = request(deadlineMs = 5_000)
         val startedAt = System.nanoTime()
-        val result = requestConfig(connection, deadlineMs = 5_000)
+        val result = requestConfig(request, connection)
         val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt)
 
         assertNull(result)
         assertTrue("requestConfig blocked for ${elapsedMs}ms", elapsedMs < 1_000)
         verify(connection).disconnect()
-        val failure = warnings.last { it.first.startsWith("Remote config request failed") }.second
-        assertTrue(failure is RemoteConfigTimeoutException)
-        assertTrue(failure!!.message!!.contains("still blocked"))
+        // nothing was sent, so it is reported as "not sent", not as a failed request
+        assertTrue("the request must be marked as not sent", request.notSent)
+        val (message, cause) = warnings.last()
+        assertTrue(message, message.startsWith("Remote config request not sent"))
+        assertTrue(message, message.contains("still blocked"))
+        assertNull(cause)
+    }
+
+    @Test
+    fun timedOutRequestWasSent() {
+        val request = request(deadlineMs = 100)
+
+        assertNull(requestConfig(request, hangingConnection()))
+
+        assertTrue("a request that timed out was sent, so it is a failure", !request.notSent)
     }
 
     @Test
@@ -134,26 +146,6 @@ class RemoteConfigRequestDeadlineTest {
         assertEquals("\"etag-2\"", result!!.configurationTag)
         assertTrue("the interrupt flag must be restored for the caller", interruptFlagAfter)
         assertTrue(warnings.none { it.first.startsWith("Remote config request failed") })
-    }
-
-    @Test
-    fun failureWithoutAnyResponseIsFlagged() {
-        val connection = mock(HttpURLConnection::class.java)
-        `when`(connection.responseCode).thenThrow(UnknownHostException("config.bugsnag.com"))
-        val request = request(deadlineMs = 5_000)
-
-        assertNull(requestConfig(request, connection))
-        assertTrue("a DNS failure never reached the service", request.failedWithoutResponse)
-    }
-
-    @Test
-    fun httpErrorIsNotFlaggedAsFailingWithoutResponse() {
-        val connection = mock(HttpURLConnection::class.java)
-        `when`(connection.responseCode).thenReturn(HttpURLConnection.HTTP_INTERNAL_ERROR)
-        val request = request(deadlineMs = 5_000)
-
-        assertNull(requestConfig(request, connection))
-        assertFalse("an HTTP 500 means the service was reached", request.failedWithoutResponse)
     }
 
     @Test

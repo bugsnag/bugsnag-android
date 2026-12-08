@@ -29,7 +29,8 @@ class RemoteConfigBasicScenario(
 ) : Scenario(config, context, eventMetadata) {
 
     companion object {
-        private const val TIMEOUT_SECONDS = 10L
+        /** Covers the SDK's random 0-10 s delay before a device's first fetch, plus the request. */
+        private const val TIMEOUT_SECONDS = 25L
         private const val UNHANDLED_DELAY_MS = 2000L
         private const val REMOTE_CONFIG_POLL_INTERVAL_MS = 100L
         private const val REMOTE_CONFIG_LOAD_DELAY_MS = 1000L
