@@ -152,33 +152,51 @@ exit:
   return count;
 }
 
-static void apply_app_data(JNIEnv *env, bugsnag_event *event, jobject data) {
+/**
+ * When apply_setter_owned is false, the fields that have their own
+ * NativeBridge setter (buildUUID, durationInForeground, inForeground,
+ * isLaunching, releaseStage, version) are left untouched so that possibly-stale
+ * data cannot overwrite a newer value written by the setter.
+ */
+static void apply_app_data(JNIEnv *env, bugsnag_event *event, jobject data,
+                           bool apply_setter_owned) {
   if (data == NULL) {
     return;
   }
 
   copy_map_value_string(env, data, "binaryArch", event->app.binary_arch,
                         sizeof(event->app.binary_arch));
-  copy_map_value_string(env, data, "buildUUID", event->app.build_uuid,
-                        sizeof(event->app.build_uuid));
+  if (apply_setter_owned) {
+    copy_map_value_string(env, data, "buildUUID", event->app.build_uuid,
+                          sizeof(event->app.build_uuid));
+  }
   event->app.duration_ms_offset = get_map_value_long(env, data, "duration");
-  event->app.duration_in_foreground_ms_offset =
-      get_map_value_long(env, data, "durationInForeground");
+  if (apply_setter_owned) {
+    // updateInForeground resets this offset when the app leaves the foreground
+    event->app.duration_in_foreground_ms_offset =
+        get_map_value_long(env, data, "durationInForeground");
+  }
 
   copy_map_value_string(env, data, "id", event->app.id, sizeof(event->app.id));
-  event->app.in_foreground = get_map_value_bool(env, data, "inForeground");
-  event->app.is_launching = get_map_value_bool(env, data, "isLaunching");
+  if (apply_setter_owned) {
+    event->app.in_foreground = get_map_value_bool(env, data, "inForeground");
+    event->app.is_launching = get_map_value_bool(env, data, "isLaunching");
+  }
 
   char name[64];
   copy_map_value_string(env, data, "name", name, sizeof(name));
   bugsnag_event_add_metadata_string(event, "app", "name", name);
 
-  copy_map_value_string(env, data, "releaseStage", event->app.release_stage,
-                        sizeof(event->app.release_stage));
+  if (apply_setter_owned) {
+    copy_map_value_string(env, data, "releaseStage", event->app.release_stage,
+                          sizeof(event->app.release_stage));
+  }
   copy_map_value_string(env, data, "type", event->app.type,
                         sizeof(event->app.type));
-  copy_map_value_string(env, data, "version", event->app.version,
-                        sizeof(event->app.version));
+  if (apply_setter_owned) {
+    copy_map_value_string(env, data, "version", event->app.version,
+                          sizeof(event->app.version));
+  }
   event->app.version_code = get_map_value_long(env, data, "versionCode");
 
   bool restricted = get_map_value_bool(env, data, "backgroundWorkRestricted");
@@ -240,7 +258,12 @@ static void populate_device_metadata(JNIEnv *env, bugsnag_event *event,
   }
 }
 
-static void apply_device_data(JNIEnv *env, bugsnag_event *event, jobject data) {
+/**
+ * When apply_setter_owned is false the orientation (kept current by its own
+ * NativeBridge setter) is left untouched.
+ */
+static void apply_device_data(JNIEnv *env, bugsnag_event *event, jobject data,
+                              bool apply_setter_owned) {
   if (data == NULL) {
     return;
   }
@@ -259,8 +282,10 @@ static void apply_device_data(JNIEnv *env, bugsnag_event *event, jobject data) {
   copy_map_value_string(env, data, "model", event->device.model,
                         sizeof(event->device.model));
 
-  copy_map_value_string(env, data, "orientation", event->device.orientation,
-                        sizeof(event->device.orientation));
+  if (apply_setter_owned) {
+    copy_map_value_string(env, data, "orientation", event->device.orientation,
+                          sizeof(event->device.orientation));
+  }
   bsg_strncpy(event->device.os_name, bsg_os_name(),
               sizeof(event->device.os_name));
   copy_map_value_string(env, data, "osVersion", event->device.os_version,
@@ -524,16 +549,16 @@ void bsg_fetch_event_java_state(JNIEnv *env, bsg_event_java_state *state) {
 
 void bsg_apply_event_java_state(JNIEnv *env, bugsnag_event *event,
                                 const bsg_event_java_state *state,
-                                bool apply_user_context) {
+                                bool apply_setter_owned) {
   if (!state->fetched) {
     return;
   }
-  if (apply_user_context) {
+  if (apply_setter_owned) {
     apply_context(env, event, state->context);
   }
-  apply_app_data(env, event, state->app);
-  apply_device_data(env, event, state->device);
-  if (apply_user_context) {
+  apply_app_data(env, event, state->app, apply_setter_owned);
+  apply_device_data(env, event, state->device, apply_setter_owned);
+  if (apply_setter_owned) {
     apply_user_data(env, event, state->user);
   }
 }

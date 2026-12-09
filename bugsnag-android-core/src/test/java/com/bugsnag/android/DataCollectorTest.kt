@@ -125,7 +125,7 @@ internal class DataCollectorTest {
 
             // populate the last known value while the IO executor is healthy
             val initial = freeDiskCollector.calculateFreeDisk()
-            Assert.assertTrue(initial > 0)
+            Assert.assertTrue(initial != null && initial > 0)
 
             // block the single IO thread
             bgTaskService.submitTask(
@@ -146,6 +146,105 @@ internal class DataCollectorTest {
                 "calculateFreeDisk took ${elapsedMs}ms",
                 elapsedMs < FREE_DISK_TIMEOUT_MS + 1000
             )
+        } finally {
+            release.countDown()
+            bgTaskService.shutdown()
+        }
+    }
+
+    /**
+     * If the IO executor is stalled before any lookup has succeeded there is no known value:
+     * calculateFreeDisk must report it as unknown (null) rather than 0 bytes free.
+     */
+    @Test
+    fun calculateFreeDiskIsNullWhenFirstLookupTimesOut() {
+        val res = Mockito.mock(Resources::class.java)
+        `when`(res.configuration).thenReturn(Configuration())
+        val bgTaskService = BackgroundTaskService()
+        val release = CountDownLatch(1)
+        val ioStarted = CountDownLatch(1)
+
+        try {
+            val freeDiskCollector = DeviceDataCollector(
+                Mockito.mock(Connectivity::class.java),
+                Mockito.mock(Context::class.java),
+                res,
+                ValueProvider(DeviceIdStore.DeviceIds("fakeDevice", "internalFakeDevice")),
+                Mockito.mock(DeviceBuildInfo::class.java),
+                File(System.getProperty("java.io.tmpdir") ?: "/tmp"),
+                ValueProvider(false),
+                bgTaskService,
+                Mockito.mock(Logger::class.java)
+            )
+
+            // block the single IO thread before the first lookup
+            bgTaskService.submitTask(
+                TaskType.IO,
+                Runnable {
+                    ioStarted.countDown()
+                    release.await()
+                }
+            )
+            Assert.assertTrue(ioStarted.await(1, TimeUnit.SECONDS))
+
+            Assert.assertNull(freeDiskCollector.calculateFreeDisk())
+            Assert.assertNull(freeDiskCollector.generateDeviceWithState(0).freeDisk)
+        } finally {
+            release.countDown()
+            bgTaskService.shutdown()
+        }
+    }
+
+    /**
+     * Future.get() clears the thread's interrupt flag when it throws InterruptedException, so
+     * calculateFreeDisk must restore it rather than silently swallowing the interrupt.
+     */
+    @Test
+    fun calculateFreeDiskRestoresInterruptFlag() {
+        val res = Mockito.mock(Resources::class.java)
+        `when`(res.configuration).thenReturn(Configuration())
+        val bgTaskService = BackgroundTaskService()
+        val release = CountDownLatch(1)
+        val ioStarted = CountDownLatch(1)
+
+        try {
+            val dataDir = File(System.getProperty("java.io.tmpdir") ?: "/tmp")
+            val freeDiskCollector = DeviceDataCollector(
+                Mockito.mock(Connectivity::class.java),
+                Mockito.mock(Context::class.java),
+                res,
+                ValueProvider(DeviceIdStore.DeviceIds("fakeDevice", "internalFakeDevice")),
+                Mockito.mock(DeviceBuildInfo::class.java),
+                dataDir,
+                ValueProvider(false),
+                bgTaskService,
+                Mockito.mock(Logger::class.java)
+            )
+            val initial = freeDiskCollector.calculateFreeDisk()
+
+            // block the single IO thread so the free disk lookup has to wait
+            bgTaskService.submitTask(
+                TaskType.IO,
+                Runnable {
+                    ioStarted.countDown()
+                    release.await()
+                }
+            )
+            Assert.assertTrue(ioStarted.await(1, TimeUnit.SECONDS))
+
+            var result: Long? = -1L
+            var interruptedAfter = false
+            val caller = thread {
+                // interrupt before waiting: Future.get() throws InterruptedException immediately
+                java.lang.Thread.currentThread().interrupt()
+                result = freeDiskCollector.calculateFreeDisk()
+                interruptedAfter = java.lang.Thread.currentThread().isInterrupted
+            }
+            caller.join(FREE_DISK_TIMEOUT_MS + 1000)
+
+            Assert.assertFalse("calculateFreeDisk did not return", caller.isAlive)
+            Assert.assertEquals(initial, result)
+            Assert.assertTrue("interrupt flag was not restored", interruptedAfter)
         } finally {
             release.countDown()
             bgTaskService.shutdown()
