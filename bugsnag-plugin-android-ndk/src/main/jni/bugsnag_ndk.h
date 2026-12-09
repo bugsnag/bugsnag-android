@@ -138,9 +138,9 @@ typedef enum {
  * concurrently with the fetch. [attempts_made] (optional) receives the number
  * of fetches made.
  */
-bsg_sync_state_result
-bsg_synchronize_java_state(JNIEnv *env, bsg_java_state_fetcher fetch,
-                           int *attempts_made);
+bsg_sync_state_result bsg_synchronize_java_state(JNIEnv *env,
+                                                 bsg_java_state_fetcher fetch,
+                                                 int *attempts_made);
 
 /**
  * Returns the isLaunching value of the next native event, or false if Bugsnag

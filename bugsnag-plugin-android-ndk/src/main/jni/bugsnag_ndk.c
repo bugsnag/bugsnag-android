@@ -1009,9 +1009,9 @@ static void JNI_NativeBridge_setInternalMetricsEnabled(JNIEnv *env,
   bsg_set_internal_metrics_enabled(enabled);
 }
 
-bsg_sync_state_result
-bsg_synchronize_java_state(JNIEnv *env, bsg_java_state_fetcher fetch,
-                           int *attempts_made) {
+bsg_sync_state_result bsg_synchronize_java_state(JNIEnv *env,
+                                                 bsg_java_state_fetcher fetch,
+                                                 int *attempts_made) {
   if (attempts_made != NULL) {
     *attempts_made = 0;
   }
