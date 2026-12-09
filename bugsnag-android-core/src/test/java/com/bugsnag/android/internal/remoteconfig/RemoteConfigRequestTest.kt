@@ -6,6 +6,7 @@ import com.bugsnag.android.Notifier
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -23,6 +24,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Date
 
+@Suppress("LargeClass")
 @RunWith(MockitoJUnitRunner::class)
 class RemoteConfigRequestTest {
 
@@ -181,6 +183,394 @@ class RemoteConfigRequestTest {
     }
 
     @Test
+    fun testParseRemoteConfig_WithMalformedJson_IsFailure() {
+        // a truncated or corrupted body must not be applied as "no rules"
+        mockConnectionWithJsonResponse("""{"discardRules": [""", "malformed-etag", "max-age=3600")
+
+        assertNull(createRequest().parseRemoteConfig(mockConnection))
+    }
+
+    @Test
+    fun testParseRemoteConfig_WithNonJsonBody_IsFailure() {
+        mockConnectionWithJsonResponse("<html>Bad Gateway</html>", "html-etag", "max-age=3600")
+
+        assertNull(createRequest().parseRemoteConfig(mockConnection))
+    }
+
+    @Test
+    fun testParseRemoteConfig_EmptyBodyWithoutContentLength_IsEmptyConfig() {
+        // e.g. a chunked response: the length is unknown (-1) but the body is empty
+        mockConnectionWithJsonResponse("", "chunked-etag", "max-age=3600")
+        `when`(mockConnection.contentLength).thenReturn(-1)
+
+        val result = createRequest().parseRemoteConfig(mockConnection)
+
+        assertEquals("chunked-etag", result?.configurationTag)
+        assertEquals(0, result?.discardRules?.size)
+    }
+
+    @Test
+    fun testParseRemoteConfig_WhitespaceBody_IsEmptyConfig() {
+        mockConnectionWithJsonResponse("  \n ", "blank-etag", "max-age=3600")
+
+        val result = createRequest().parseRemoteConfig(mockConnection)
+
+        assertEquals("blank-etag", result?.configurationTag)
+        assertEquals(0, result?.discardRules?.size)
+    }
+
+    @Test
+    fun testParseRemoteConfig_BodyAtSizeLimit_IsParsed() {
+        val json = """{"discardRules": [{"matchType": "ALL"}]}"""
+        val body = json.padEnd(RemoteConfigRequest.MAX_RESPONSE_BODY_BYTES.toInt(), ' ')
+        mockConnectionWithJsonResponse(body, "limit-etag", "max-age=3600")
+
+        val result = createRequest().parseRemoteConfig(mockConnection)
+
+        assertEquals("limit-etag", result?.configurationTag)
+        assertEquals(1, result?.discardRules?.size)
+    }
+
+    @Test
+    fun testParseRemoteConfig_BodyOverSizeLimitWithoutContentLength_IsFailure() {
+        // a chunked body (no Content-Length) is only read up to the limit, then refused
+        val json = """{"discardRules": []}"""
+        val body = json.padEnd(RemoteConfigRequest.MAX_RESPONSE_BODY_BYTES.toInt() + 1, ' ')
+        mockConnectionWithJsonResponse(body, "huge-etag", "max-age=3600")
+        `when`(mockConnection.contentLength).thenReturn(-1)
+
+        assertNull(createRequest().parseRemoteConfig(mockConnection))
+    }
+
+    @Test
+    fun testParseRemoteConfig_ContentLengthOverSizeLimit_IsFailureWithoutReadingBody() {
+        `when`(mockConnection.getHeaderField("ETag")).thenReturn("huge-etag")
+        `when`(mockConnection.getHeaderField("Cache-Control")).thenReturn("max-age=3600")
+        `when`(mockConnection.contentLength).thenReturn(RemoteConfigRequest.MAX_RESPONSE_BODY_BYTES.toInt() + 1)
+
+        assertNull(createRequest().parseRemoteConfig(mockConnection))
+        verify(mockConnection, never()).inputStream
+    }
+
+    @Test
+    fun requestConfigReadsRetryAfterSecondsFromErrorResponse() {
+        val request = requestWithRetryAfter(HttpURLConnection.HTTP_UNAVAILABLE, "3600")
+
+        assertEquals(3_600_000L, request.retryAfterMs)
+    }
+
+    @Test
+    fun requestConfigReadsRetryAfterFromHttp400() {
+        val request = requestWithRetryAfter(HttpURLConnection.HTTP_BAD_REQUEST, " 120 ")
+
+        assertEquals(120_000L, request.retryAfterMs)
+    }
+
+    @Test
+    fun requestConfigIgnoresUnsupportedRetryAfterValues() {
+        listOf("Wed, 21 Oct 2026 07:28:00 GMT", "-5", "soon", "1.5").forEach { value ->
+            val request = requestWithRetryAfter(HttpURLConnection.HTTP_UNAVAILABLE, value)
+            assertNull("Retry-After '$value'", request.retryAfterMs)
+        }
+    }
+
+    @Test
+    fun requestConfigClampsHugeRetryAfter() {
+        val request = requestWithRetryAfter(HttpURLConnection.HTTP_UNAVAILABLE, Long.MAX_VALUE.toString())
+
+        assertEquals(RemoteConfigState.BACKOFF_CAP_MS, request.retryAfterMs)
+    }
+
+    @Test
+    fun maxAgeIsUsedExactlyWithNoCut() {
+        repeat(20) {
+            mockConnectionWithJsonResponse("""{"discardRules": []}""", "exact-etag", "max-age=3600")
+
+            val result = createRequest().parseRemoteConfig(mockConnection)
+
+            assertEquals(3_600_000L, result?.configurationLifetimeMs)
+            assertExpiryWithinTolerance(result!!.configurationExpiry.time, 3_600_000L)
+        }
+    }
+
+    @Test
+    fun missingMaxAgeIsAFailure() {
+        mockConnectionWithJsonResponse("""{"discardRules": []}""", "default-etag", null)
+
+        // no default lifetime: null starts the jittered backoff
+        assertNull(createRequest().parseRemoteConfig(mockConnection))
+    }
+
+    @Test
+    fun negativeMaxAgeIsAFailure() {
+        mockConnectionWithJsonResponse("""{"discardRules": []}""", "negative-etag", "max-age=-1")
+
+        assertNull(createRequest().parseRemoteConfig(mockConnection))
+    }
+
+    @Test
+    fun maxAgeZeroIsAFailure() {
+        mockConnectionWithJsonResponse("""{"discardRules": [{"matchType": "ALL"}]}""", "zero-etag", "max-age=0")
+
+        val result = createRequest().parseRemoteConfig(mockConnection)
+
+        // null starts the jittered backoff, as for any other failed fetch
+        assertNull(result)
+    }
+
+    @Test
+    fun maxAgeOfOneSecondGetsSixtySecondsAdded() {
+        mockConnectionWithJsonResponse("""{"discardRules": []}""", "short-etag", "max-age=1")
+
+        val result = createRequest().parseRemoteConfig(mockConnection)
+
+        assertEquals(61_000L, result?.configurationLifetimeMs)
+        assertExpiryWithinTolerance(result!!.configurationExpiry.time, 61_000L)
+    }
+
+    @Test
+    fun maxAgeOfFiftyNineSecondsGetsSixtySecondsAdded() {
+        mockConnectionWithJsonResponse("""{"discardRules": []}""", "short-etag", "max-age=59")
+
+        val result = createRequest().parseRemoteConfig(mockConnection)
+
+        assertEquals(119_000L, result?.configurationLifetimeMs)
+    }
+
+    @Test
+    fun maxAgeOfSixtySecondsIsUsedAsSent() {
+        mockConnectionWithJsonResponse("""{"discardRules": []}""", "short-etag", "max-age=60")
+
+        val result = createRequest().parseRemoteConfig(mockConnection)
+
+        assertEquals(60_000L, result?.configurationLifetimeMs)
+    }
+
+    @Test
+    fun http304WithMaxAgeZeroIsAFailure() {
+        val existingConfig = com.bugsnag.android.RemoteConfig(
+            "cached-etag",
+            Date(System.currentTimeMillis() - 1000),
+            emptyList(),
+            configurationLifetimeMs = 7_200_000L
+        )
+
+        val result = requestConfigWithMockedUrl(
+            existingConfig = existingConfig,
+            responseCode = HttpURLConnection.HTTP_NOT_MODIFIED,
+            etag = "cached-etag",
+            cacheControl = "max-age=0"
+        ) { request ->
+            // the server confirmed the cached rules, so they are kept while the backoff runs
+            assertSame(existingConfig, request.notModifiedConfig)
+        }
+
+        // null starts the jittered backoff, as for max-age=0 on a 200
+        assertNull(result)
+    }
+
+    @Test
+    fun failed304WithADifferentETagDoesNotConfirmTheCachedConfig() {
+        val existingConfig = com.bugsnag.android.RemoteConfig(
+            "cached-etag",
+            Date(System.currentTimeMillis() - 1000),
+            emptyList(),
+            configurationLifetimeMs = 7_200_000L
+        )
+
+        val result = requestConfigWithMockedUrl(
+            existingConfig = existingConfig,
+            responseCode = HttpURLConnection.HTTP_NOT_MODIFIED,
+            etag = "other-etag",
+            cacheControl = "max-age=0"
+        ) { request ->
+            assertNull(request.notModifiedConfig)
+        }
+
+        assertNull(result)
+    }
+
+    @Test
+    fun http304WithNoCachedConfigIsAFailure() {
+        // without a cached config no If-None-Match is sent, so a 304 here is a server/proxy error:
+        // there are no rules to renew and no previous ETag to fall back on
+        val result = requestConfigWithMockedUrl(
+            existingConfig = null,
+            responseCode = HttpURLConnection.HTTP_NOT_MODIFIED,
+            etag = "server-etag",
+            cacheControl = "max-age=3600"
+        ) { request ->
+            assertNull(request.notModifiedConfig)
+            assertNull(request.retryAfterMs)
+        }
+
+        assertNull(result)
+        verify(mockConnection, never()).setRequestProperty(eq("If-None-Match"), anyString())
+    }
+
+    @Test
+    fun failed200DoesNotConfirmTheCachedConfig() {
+        val existingConfig = com.bugsnag.android.RemoteConfig(
+            "cached-etag",
+            Date(System.currentTimeMillis() - 1000),
+            emptyList(),
+            configurationLifetimeMs = 7_200_000L
+        )
+
+        val result = requestConfigWithMockedUrl(
+            existingConfig = existingConfig,
+            responseCode = HttpURLConnection.HTTP_OK,
+            jsonResponse = """{"discardRules": []}""",
+            etag = "new-etag",
+            cacheControl = "max-age=0"
+        ) { request ->
+            assertNull(request.notModifiedConfig)
+        }
+
+        assertNull(result)
+    }
+
+    @Test
+    fun longMaxAgeIsUsedAsSent() {
+        mockConnectionWithJsonResponse("""{"discardRules": []}""", "long-etag", "max-age=${THIRTY_DAYS_MS / 1000}")
+
+        val result = createRequest().parseRemoteConfig(mockConnection)
+
+        assertEquals(THIRTY_DAYS_MS, result?.configurationLifetimeMs)
+        assertExpiryWithinTolerance(result!!.configurationExpiry.time, THIRTY_DAYS_MS)
+    }
+
+    @Test
+    fun http304WithoutMaxAgeAndAZeroCachedLifetimeIsAFailure() {
+        val existingConfig = com.bugsnag.android.RemoteConfig(
+            "cached-etag",
+            Date(System.currentTimeMillis() - 1000),
+            emptyList(),
+            configurationLifetimeMs = 0L
+        )
+
+        val result = requestConfigWithMockedUrl(
+            existingConfig = existingConfig,
+            responseCode = HttpURLConnection.HTTP_NOT_MODIFIED,
+            etag = "cached-etag",
+            cacheControl = null
+        )
+
+        assertNull(result)
+    }
+
+    @Test
+    fun errorConfigIsAppendedToAPlainEndpoint() {
+        assertEquals(
+            "https://config.bugsnag.com/error-config",
+            RemoteConfigRequest.errorConfigUrl("https://config.bugsnag.com/")
+        )
+        assertEquals(
+            "https://config.bugsnag.com/error-config",
+            RemoteConfigRequest.errorConfigUrl("https://config.bugsnag.com")
+        )
+        assertEquals(
+            "https://bugsnag.internal/remote/error-config",
+            RemoteConfigRequest.errorConfigUrl("https://bugsnag.internal/remote/")
+        )
+    }
+
+    @Test
+    fun endpointThatAlreadyEndsInErrorConfigIsUsedAsItIs() {
+        assertEquals(
+            "https://bugsnag.internal/error-config",
+            RemoteConfigRequest.errorConfigUrl("https://bugsnag.internal/error-config")
+        )
+        assertEquals(
+            "https://bugsnag.internal/error-config",
+            RemoteConfigRequest.errorConfigUrl("https://bugsnag.internal/error-config/")
+        )
+        // only a whole path segment counts
+        assertEquals(
+            "https://bugsnag.internal/my-error-config/error-config",
+            RemoteConfigRequest.errorConfigUrl("https://bugsnag.internal/my-error-config")
+        )
+    }
+
+    @Test
+    fun http304WithoutMaxAgeKeepsTheCachedConfigsLifetime() {
+        val existingConfig = com.bugsnag.android.RemoteConfig(
+            "cached-etag",
+            Date(System.currentTimeMillis() - 1000),
+            listOf(com.bugsnag.android.DiscardRule.All),
+            configurationLifetimeMs = 7_200_000L
+        )
+
+        val result = requestConfigWithMockedUrl(
+            existingConfig = existingConfig,
+            responseCode = HttpURLConnection.HTTP_NOT_MODIFIED,
+            etag = "cached-etag",
+            cacheControl = null
+        )
+
+        // the previous 2 h lifetime is reused as-is
+        assertEquals(7_200_000L, result?.configurationLifetimeMs)
+        assertExpiryWithinTolerance(result!!.configurationExpiry.time, 7_200_000L)
+        assertEquals(existingConfig.discardRules, result.discardRules)
+    }
+
+    @Test
+    fun http304WithoutMaxAgeAndUnknownLifetimeIsAFailure() {
+        // a config stored by an older SDK has no recorded lifetime
+        val existingConfig = createRemoteConfig("cached-etag", -1000, emptyList())
+
+        val result = requestConfigWithMockedUrl(
+            existingConfig = existingConfig,
+            responseCode = HttpURLConnection.HTTP_NOT_MODIFIED,
+            etag = "cached-etag",
+            cacheControl = null
+        )
+
+        assertNull(result)
+    }
+
+    @Test
+    fun http304WithMaxAgeUsesIt() {
+        val existingConfig = com.bugsnag.android.RemoteConfig(
+            "cached-etag",
+            Date(System.currentTimeMillis() - 1000),
+            emptyList(),
+            configurationLifetimeMs = 7_200_000L
+        )
+
+        val result = requestConfigWithMockedUrl(
+            existingConfig = existingConfig,
+            responseCode = HttpURLConnection.HTTP_NOT_MODIFIED,
+            etag = "cached-etag",
+            cacheControl = "max-age=5400"
+        )
+
+        assertEquals(5_400_000L, result?.configurationLifetimeMs)
+    }
+
+    @Test
+    fun http304WithAFewSecondsMaxAgeIsUsedAsSent() {
+        val existingConfig = com.bugsnag.android.RemoteConfig(
+            "cached-etag",
+            Date(System.currentTimeMillis() - 1000),
+            emptyList(),
+            configurationLifetimeMs = 7_200_000L
+        )
+
+        val result = requestConfigWithMockedUrl(
+            existingConfig = existingConfig,
+            responseCode = HttpURLConnection.HTTP_NOT_MODIFIED,
+            etag = "cached-etag",
+            cacheControl = "max-age=3"
+        )
+
+        // 3 s as sent (no 60 s added on a 304), not the cached 2 h lifetime
+        assertEquals(3_000L, result?.configurationLifetimeMs)
+        assertExpiryWithinTolerance(result!!.configurationExpiry.time, 3_000L)
+        assertEquals("cached-etag", result.configurationTag)
+    }
+
+    @Test
     fun testParseRemoteConfig_WithNoEtag_IsInvalid() {
         // Given: A valid JSON response with discard rules but no ETag
         val jsonResponse = """{"discardRules": [{"match_type": "ALL"}]}"""
@@ -217,24 +607,14 @@ class RemoteConfigRequestTest {
     }
 
     @Test
-    fun testParseRemoteConfig_WithDefaultCacheControlExpiry() {
-        // Given: Response without Cache-Control header
-        val jsonResponse = """{"discardRules": []}"""
-        mockConnectionWithJsonResponse(jsonResponse, "test-tag", null)
+    fun testParseRemoteConfig_WithoutCacheControlIsAFailure() {
+        mockConnectionWithEmptyResponse("test-tag", null)
 
-        // When: Parsing the remote config
-        val result = createRequest().parseRemoteConfig(mockConnection)
-
-        // Then: Default expiry is used (24 hours)
-        assertNotNull(result)
-        assertExpiryWithinTolerance(
-            result!!.configurationExpiry.time,
-            RemoteConfigRequest.DEFAULT_CONFIG_EXPIRY_TIME
-        )
+        assertNull(createRequest().parseRemoteConfig(mockConnection))
     }
 
     @Test
-    fun testParseRemoteConfig_WithMalformedCacheControl() {
+    fun testParseRemoteConfig_WithMalformedCacheControlIsAFailure() {
         // Given: Response with malformed Cache-Control header
         val jsonResponse = """{"discardRules": []}"""
         mockConnectionWithJsonResponse(jsonResponse, "test-tag", "invalid-cache-control")
@@ -242,12 +622,8 @@ class RemoteConfigRequestTest {
         // When: Parsing the remote config
         val result = createRequest().parseRemoteConfig(mockConnection)
 
-        // Then: Default expiry is used
-        assertNotNull(result)
-        assertExpiryWithinTolerance(
-            result!!.configurationExpiry.time,
-            RemoteConfigRequest.DEFAULT_CONFIG_EXPIRY_TIME
-        )
+        // Then: no usable max-age is a failure
+        assertNull(result)
     }
 
     @Test
@@ -266,17 +642,12 @@ class RemoteConfigRequestTest {
     }
 
     @Test
-    fun testParseRemoteConfig_WithZeroMaxAgeSetsImmediateExpiry() {
-        val jsonResponse = """{"discardRules": []}"""
-        mockConnectionWithJsonResponse(jsonResponse, "test-tag", "max-age=0")
+    fun testParseRemoteConfig_WithZeroMaxAgeAndEmptyBodyIsAFailure() {
+        mockConnectionWithJsonResponse("", "test-tag", "max-age=0")
 
         val result = createRequest().parseRemoteConfig(mockConnection)
 
-        assertNotNull(result)
-        assertExpiryWithinTolerance(
-            result!!.configurationExpiry.time,
-            0L
-        )
+        assertNull(result)
     }
 
     @Test
@@ -289,6 +660,7 @@ class RemoteConfigRequestTest {
 
         assertNotNull(result)
         assertTrue(result!!.configurationExpiry.time >= beforeRequest)
+        assertTrue(result.configurationLifetimeMs!! > THIRTY_DAYS_MS)
     }
 
     @Test
@@ -506,7 +878,7 @@ class RemoteConfigRequestTest {
             existingConfig = existingConfig,
             responseCode = HttpURLConnection.HTTP_NOT_MODIFIED,
             etag = "changed-etag",
-            cacheControl = "max-age=0"
+            cacheControl = "max-age=5400"
         )
 
         assertNull(result)
@@ -603,7 +975,8 @@ class RemoteConfigRequestTest {
         etag: String? = null,
         cacheControl: String? = null,
         deviceId: String? = null,
-        endpoint: String = baseUrl
+        endpoint: String = baseUrl,
+        inspect: (RemoteConfigRequest) -> Unit = {}
     ): com.bugsnag.android.RemoteConfig? {
         return mockConstruction(URL::class.java) { mockUrl, _ ->
             `when`(mockUrl.openConnection()).thenReturn(mockConnection)
@@ -620,7 +993,8 @@ class RemoteConfigRequestTest {
                 }
             }
         }.use {
-            createRequest(existingConfig, deviceId, endpoint).requestConfig()
+            val request = createRequest(existingConfig, deviceId, endpoint)
+            request.requestConfig().also { inspect(request) }
         }.also {
             verify(mockConnection).setConnectTimeout(RemoteConfigRequest.REQUEST_TIMEOUT_MS)
             verify(mockConnection).setReadTimeout(RemoteConfigRequest.REQUEST_TIMEOUT_MS)
@@ -628,8 +1002,85 @@ class RemoteConfigRequestTest {
         }
     }
 
+    /** Sends a request that gets [responseCode] with `Retry-After: [retryAfter]`, and returns it. */
+    private fun requestWithRetryAfter(responseCode: Int, retryAfter: String): RemoteConfigRequest {
+        val request = createRequest()
+        mockConstruction(URL::class.java) { mockUrl, _ ->
+            `when`(mockUrl.openConnection()).thenReturn(mockConnection)
+            `when`(mockConnection.responseCode).thenReturn(responseCode)
+            `when`(mockConnection.getHeaderField(RemoteConfigRequest.HEADER_RETRY_AFTER)).thenReturn(retryAfter)
+        }.use {
+            assertNull(request.requestConfig())
+        }
+        return request
+    }
+
     private fun createRequestWithExistingConfig(existingConfig: com.bugsnag.android.RemoteConfig): RemoteConfigRequest {
         return createRequest(existingConfig)
+    }
+
+    @Test
+    fun maxAgeIsReadCaseInsensitivelyAndMayBeQuoted() {
+        val accepted = mapOf(
+            "max-age=3600" to 3_600_000L,
+            "MAX-AGE=3600" to 3_600_000L,
+            "Max-Age=120" to 120_000L,
+            "max-age=\"3600\"" to 3_600_000L,
+            "no-cache, max-age=3600" to 3_600_000L,
+            "public,max-age=600,must-revalidate" to 600_000L,
+            "private, MAX-AGE=\"90\" , no-transform" to 90_000L,
+            "max-age = 300" to 300_000L
+        )
+        accepted.forEach { (cacheControl, lifetimeMs) ->
+            mockConnectionWithJsonResponse("""{"discardRules": []}""", "etag", cacheControl)
+
+            val result = createRequest().parseRemoteConfig(mockConnection)
+
+            assertEquals(cacheControl, lifetimeMs, result?.configurationLifetimeMs)
+        }
+    }
+
+    @Test
+    fun maxAgeThatIsNotWholeSecondsOrNotTheMaxAgeDirectiveIsAFailure() {
+        listOf(
+            "max-age=0.5",
+            "max-age=\"3600",
+            "max-age=3600\"",
+            "s-maxage=3600",
+            "x-max-age=3600",
+            "max-age=",
+            "max-age=1e3",
+            "no-cache"
+        ).forEach { cacheControl ->
+            mockConnectionWithJsonResponse("""{"discardRules": []}""", "etag", cacheControl)
+
+            assertNull(cacheControl, createRequest().parseRemoteConfig(mockConnection))
+        }
+    }
+
+    @Test
+    fun invalidDiscardRuleEntriesAreSkippedAndTheOthersApply() {
+        mockConnectionWithJsonResponse(
+            """{"discardRules": ["abc", 5, null, [], {"matchType": "UNKNOWN"}, {"matchType": 7},
+                |{"matchType": "HASH", "hash": "not-an-object"}, {"matchType": "ALL_HANDLED"}]}""".trimMargin(),
+            "etag",
+            "max-age=3600"
+        )
+
+        val result = createRequest().parseRemoteConfig(mockConnection)
+
+        assertEquals(listOf(com.bugsnag.android.DiscardRule.AllHandled), result?.discardRules)
+    }
+
+    @Test
+    fun discardRulesThatAreNotAListMeanNoRules() {
+        listOf("\"abc\"", "5", "null", "{}").forEach { rules ->
+            mockConnectionWithJsonResponse("""{"discardRules": $rules}""", "etag", "max-age=3600")
+
+            val result = createRequest().parseRemoteConfig(mockConnection)
+
+            assertEquals(rules, emptyList<com.bugsnag.android.DiscardRule>(), result?.discardRules)
+        }
     }
 
     private fun mockConnectionWithJsonResponse(
@@ -668,3 +1119,5 @@ class RemoteConfigRequestTest {
         assertEquals(expectedExpiry.toDouble(), actualExpiryTime.toDouble(), 1000.0)
     }
 }
+
+private const val THIRTY_DAYS_MS = 30L * 24 * 60 * 60 * 1000

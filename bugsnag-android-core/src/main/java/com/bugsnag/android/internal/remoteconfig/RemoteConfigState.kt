@@ -7,12 +7,16 @@ import com.bugsnag.android.RemoteConfig
 import com.bugsnag.android.internal.BackgroundTaskService
 import com.bugsnag.android.internal.ImmutableConfig
 import com.bugsnag.android.internal.TaskType
+import java.util.Date
 import java.util.concurrent.Callable
+import java.util.concurrent.CancellationException
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import kotlin.random.Random
 
-@Suppress("LongParameterList")
+@Suppress("LongParameterList", "TooManyFunctions")
 internal class RemoteConfigState(
     private val store: RemoteConfigStore,
     private val config: ImmutableConfig,
@@ -27,8 +31,12 @@ internal class RemoteConfigState(
      * would push the backoff towards 24h and leave the config stale once the device is back online.
      */
     networkAvailable: () -> Boolean = { true },
-    /** How long [connectionLost] waits before re-checking the network; 0 disables the re-check. */
-    private val networkLossGraceMs: Long = NETWORK_LOSS_GRACE_MS,
+    /**
+     * How long a device that has never fetched waits before its first fetch. Many devices can hit
+     * their first error at the same moment (a release, or a crash that affects everyone), so a
+     * random delay spreads their first requests out instead of sending them all at once.
+     */
+    private val firstFetchDelayMs: () -> Long = { Random.Default.nextLong(0L, FIRST_FETCH_JITTER_MAX_MS + 1) },
 ) {
     /** Unknown connectivity counts as available, matching DefaultDelivery. */
     private val isNetworkAvailable: () -> Boolean = { runCatching(networkAvailable).getOrDefault(true) }
@@ -38,6 +46,10 @@ internal class RemoteConfigState(
     private val requestLock = Any()
     @Volatile
     private var inFlightRequest: Future<RemoteConfig?>? = null
+
+    /** True while [inFlightRequest] is a first fetch held back by its random delay. */
+    @Volatile
+    private var inFlightRequestDelayed: Boolean = false
 
     init {
         if (!enabled) {
@@ -78,10 +90,10 @@ internal class RemoteConfigState(
             logger.d("Skipping remote config download because cooldown is active ${cooldownDescription()}")
             return
         }
-        // Check if the config is within around 2 hours of expiring
+        // A config is only refreshed once it has expired: there is no early refresh window
         if (currentConfig != null && !shouldRefresh(currentConfig)) {
             logger.d(
-                "Remote config is already available and not near expiry; skipping download " +
+                "Remote config is already available and still valid; skipping download " +
                     "tag=${currentConfig.configurationTag ?: "<null>"} expiry=${currentConfig.configurationExpiry.time}"
             )
             return
@@ -89,7 +101,7 @@ internal class RemoteConfigState(
 
         if (currentConfig != null) {
             logger.i(
-                "Remote config is near expiry; scheduling refresh " +
+                "Remote config has expired; scheduling refresh " +
                     "tag=${currentConfig.configurationTag ?: "<null>"} expiry=${currentConfig.configurationExpiry.time}"
             )
         } else {
@@ -109,21 +121,26 @@ internal class RemoteConfigState(
         // Schedule the download in background
         try {
             logger.d("Submitting remote config download task")
-            requestRemoteConfig()
+            requestRemoteConfig(delayMs = if (isFirstFetch()) firstFetchDelay() else 0L)
         } catch (ex: Exception) {
             logger.w("Failed to schedule remote config download", ex)
             clearInFlightRequest()
         }
     }
 
-    private fun shouldRefresh(remoteConfig: RemoteConfig): Boolean {
-        val now = clock.currentTimeMillis()
-        val expiryTime = remoteConfig.configurationExpiry.time
-        val timeUntilExpiry = expiryTime - now
+    /**
+     * True when this device has never had a config and has no failed fetches on record. Both come
+     * from memory (loaded from disk when the store was created), so the calling thread does no I/O.
+     * A device in backoff needs no delay: its cooldown is already randomised.
+     */
+    private fun isFirstFetch(): Boolean =
+        store.cachedCurrentOrExpired() == null && store.failureCount() == 0
 
-        // Refresh if we're within 2 hours of expiry
-        return timeUntilExpiry <= REFRESH_BUFFER_MS
-    }
+    private fun firstFetchDelay(): Long =
+        runCatching(firstFetchDelayMs).getOrDefault(0L).coerceIn(0L, FIRST_FETCH_JITTER_MAX_MS)
+
+    /** A config is refreshed only once it has expired; there is no early refresh window. */
+    private fun shouldRefresh(remoteConfig: RemoteConfig): Boolean = isExpired(remoteConfig)
 
     fun getRemoteConfig(timeout: Long, timeUnit: TimeUnit): RemoteConfig? {
         if (!enabled) {
@@ -134,7 +151,7 @@ internal class RemoteConfigState(
         val memoryConfig = store.current()
         if (memoryConfig != null) {
             if (shouldRefresh(memoryConfig)) {
-                logger.d("In-memory remote config is near expiry; scheduling background refresh")
+                logger.d("In-memory remote config has expired; scheduling background refresh")
                 scheduleDownloadIfRequired()
             }
             logger.d(
@@ -182,6 +199,50 @@ internal class RemoteConfigState(
         }
     }
 
+    /**
+     * The config to apply to an event that is being delivered. When no valid config is cached but a
+     * fetch is in flight (usually the one this event has just started, after the cached config
+     * expired or a backoff ended), this waits up to [waitMs] for that fetch, so the event that
+     * triggers a refresh is checked against the fresh rules instead of always being sent.
+     *
+     * It never waits when a valid config is cached, when no fetch is running (offline, cooldown
+     * active, remote config disabled) or for a first fetch held back by its random delay (up to
+     * [FIRST_FETCH_JITTER_MAX_MS]). Called only on the delivery thread, never the main thread.
+     */
+    fun remoteConfigForDelivery(waitMs: Long = DELIVERY_WAIT_MS): RemoteConfig? {
+        if (!enabled) {
+            return null
+        }
+        val cached = store.current()
+        if (cached != null || waitMs <= 0L) {
+            return cached
+        }
+
+        val request = synchronized(requestLock) {
+            currentInFlightRequest()?.takeUnless { inFlightRequestDelayed }
+        }
+        if (request != null) {
+            awaitFetch(request, waitMs)
+        }
+        return store.current()
+    }
+
+    private fun awaitFetch(request: Future<RemoteConfig?>, waitMs: Long) {
+        logger.d("No valid remote config cached; waiting up to ${waitMs}ms for the in-flight fetch")
+        try {
+            request.get(waitMs, TimeUnit.MILLISECONDS)
+        } catch (ex: TimeoutException) {
+            logger.d("Remote config fetch did not finish within ${waitMs}ms; delivering without it", ex)
+        } catch (ex: InterruptedException) {
+            Thread.currentThread().interrupt()
+            logger.d("Interrupted while waiting for the remote config fetch; delivering without it", ex)
+        } catch (ex: ExecutionException) {
+            logger.w("Remote config fetch failed while an event waited for it", ex)
+        } catch (ex: CancellationException) {
+            logger.d("Remote config fetch was cancelled while an event waited for it", ex)
+        }
+    }
+
     fun peekRemoteConfig(): RemoteConfig? {
         if (!enabled) {
             return null
@@ -191,9 +252,10 @@ internal class RemoteConfigState(
     }
 
     private fun isExpired(remoteConfig: RemoteConfig): Boolean =
-        remoteConfig.configurationExpiry.time <= clock.currentTimeMillis()
+        isRemoteConfigExpired(remoteConfig, clock)
 
-    private fun requestRemoteConfig(): Future<RemoteConfig?> {
+    /** @param delayMs how long the background task waits before fetching; only the first fetch waits. */
+    private fun requestRemoteConfig(delayMs: Long = 0L): Future<RemoteConfig?> {
         currentInFlightRequest()?.let {
             logger.d("Reusing in-flight remote config request")
             return it
@@ -211,23 +273,41 @@ internal class RemoteConfigState(
                 return@synchronized immediateFuture(currentConfig)
             }
             logger.d("Submitting remote config request task to the background executor")
-            submitRemoteConfigRequest().also {
+            submitRemoteConfigRequest(delayMs).also {
                 inFlightRequest = it
+                inFlightRequestDelayed = delayMs > 0L
             }
         }
     }
 
-    private fun submitRemoteConfigRequest(): Future<RemoteConfig?> {
+    private fun submitRemoteConfigRequest(delayMs: Long): Future<RemoteConfig?> {
         return backgroundTaskService.submitTask(
             TaskType.REMOTE_CONFIG,
             Callable<RemoteConfig?> {
                 try {
-                    loadOrRequestRemoteConfig()
+                    // while waiting the request stays in flight, so other errors do not queue more
+                    if (waitBeforeFirstFetch(delayMs)) loadOrRequestRemoteConfig() else store.currentOrExpired()
                 } finally {
                     clearInFlightRequest()
                 }
             }
         )
+    }
+
+    /** Returns false if the wait was interrupted (the SDK is shutting down), so no fetch is sent. */
+    private fun waitBeforeFirstFetch(delayMs: Long): Boolean {
+        if (delayMs <= 0L) {
+            return true
+        }
+        logger.i("Delaying first remote config fetch by ${delayMs}ms")
+        return try {
+            Thread.sleep(delayMs)
+            true
+        } catch (ex: InterruptedException) {
+            Thread.currentThread().interrupt()
+            logger.d("First remote config fetch delay was interrupted; skipping the fetch")
+            false
+        }
     }
 
     private fun loadOrRequestRemoteConfig(): RemoteConfig? {
@@ -245,12 +325,7 @@ internal class RemoteConfigState(
 
     private fun requestRemoteConfigWithLock(): RemoteConfig? {
         val lockedConfig = store.reloadCurrentOrExpired()
-        val cooldownUntil = store.reloadCooldownUntil()
-        if (cooldownUntil > clock.currentTimeMillis()) {
-            logger.i(
-                "Skipping remote config request after acquiring cross-process lock because " +
-                    "cooldown is active ${cooldownDescription()}"
-            )
+        if (isCooldownActiveUnderLock() || countUnfinishedRequest()) {
             return lockedConfig
         }
 
@@ -272,6 +347,30 @@ internal class RemoteConfigState(
         return requestAndStoreRemoteConfig(lockedConfig)
     }
 
+    private fun isCooldownActiveUnderLock(): Boolean {
+        val active = store.reloadCooldownUntil() > clock.currentTimeMillis()
+        if (active) {
+            logger.i(
+                "Skipping remote config request after acquiring cross-process lock because " +
+                    "cooldown is active ${cooldownDescription()}"
+            )
+        }
+        return active
+    }
+
+    /**
+     * When the app was closed or crashed while the last fetch was waiting for its response, counts
+     * it now as one failure and returns true (no fetch now), so a fetch that never completes still
+     * backs off. Called under the cross-process lock, so no other process is fetching.
+     */
+    private fun countUnfinishedRequest(): Boolean {
+        if (!store.takeUnfinishedRequest()) {
+            return false
+        }
+        startBackoff(retryAfterMs = null, reason = "The last remote config request never finished")
+        return true
+    }
+
     private fun requestAndStoreRemoteConfig(lockedConfig: RemoteConfig?): RemoteConfig? {
         val deviceId = try {
             deviceIdProvider()
@@ -280,7 +379,19 @@ internal class RemoteConfigState(
             null
         }
         val request = RemoteConfigRequest(config, notifier, lockedConfig, clock, deviceId)
-        val refreshedConfig = request.requestConfig()
+        store.markRequestSent()
+        try {
+            return handleResponse(request, request.requestConfig(), lockedConfig)
+        } finally {
+            store.clearRequestSent()
+        }
+    }
+
+    private fun handleResponse(
+        request: RemoteConfigRequest,
+        refreshedConfig: RemoteConfig?,
+        lockedConfig: RemoteConfig?
+    ): RemoteConfig? {
         if (refreshedConfig != null) {
             logger.i(
                 "Received remote config from the endpoint; persisting response " +
@@ -292,25 +403,69 @@ internal class RemoteConfigState(
             return refreshedConfig
         }
 
-        if (connectionLost(request.failedWithoutResponse, networkLossGraceMs, isNetworkAvailable)) {
-            // the connection dropped during the request: the service was never reached, so this
-            // is not a failure the backoff should count
-            logger.i("Remote config request failed after the network connection was lost; not starting backoff")
+        if (request.notSent) {
+            // nothing reached the network: only a request that was actually sent can fail
+            logState("remote config request not sent", lockedConfig)
             return lockedConfig
         }
 
-        // failureCount was reloaded from disk by reloadCooldownUntil() under the cross-process lock
-        val failureIndex = store.failureCount()
-        val cooldown = computeCooldown(failureIndex, nowMs = clock.currentTimeMillis())
-        val failedCooldownUntil = cooldown.cooldownUntilMs
-        store.setCooldownUntil(failedCooldownUntil, failureIndex + 1)
-        logger.w(
-            "Remote config request did not return a config; starting backoff " +
-                "k=$failureIndex ceilingMs=${cooldown.ceilingMs} " +
-                "durationMs=${cooldown.durationMs} until=$failedCooldownUntil"
+        val (failedCooldownUntil, anchor) = startBackoff(
+            request.retryAfterMs,
+            reason = "Remote config request did not return a config"
         )
+        val unchangedConfig = request.notModifiedConfig
+        if (unchangedConfig != null) {
+            return keepRulesUntilBackoffEnds(unchangedConfig, failedCooldownUntil, anchor)
+        }
         logState("remote config request failed", lockedConfig)
         return lockedConfig
+    }
+
+    /**
+     * Counts one failed fetch: starts the jittered backoff for the current failure count and
+     * increments it. Returns when the backoff ends and its anchor, so rules kept through it (a
+     * failed 304) end at the same moment.
+     */
+    private fun startBackoff(retryAfterMs: Long?, reason: String): Pair<Long, TimeAnchor> {
+        // failureCount was reloaded from disk by reloadCooldownUntil() under the cross-process lock
+        val failureIndex = store.failureCount()
+        val anchor = TimeAnchor.now(clock)
+        val cooldown = computeCooldown(failureIndex, nowMs = anchor.wallMs, retryAfterMs = retryAfterMs)
+        val cooldownUntil = cooldown.cooldownUntilMs
+        store.setCooldownUntil(cooldownUntil, failureIndex + 1, anchor)
+        logger.w(
+            "$reason; starting backoff " +
+                "k=$failureIndex ceilingMs=${cooldown.ceilingMs} " +
+                "retryAfterMs=${retryAfterMs ?: "<none>"} " +
+                "durationMs=${cooldown.durationMs} until=$cooldownUntil"
+        )
+        return cooldownUntil to anchor
+    }
+
+    /**
+     * A 304 confirmed the cached rules are still current, but its max-age was unusable. The rules
+     * keep applying until the backoff ends (the next fetch is not allowed before then anyway); the
+     * tag and lifetime are kept, so the next fetch sends the same ETag.
+     */
+    private fun keepRulesUntilBackoffEnds(
+        unchangedConfig: RemoteConfig,
+        cooldownUntil: Long,
+        cooldownAnchor: TimeAnchor
+    ): RemoteConfig {
+        val keptConfig = RemoteConfig(
+            unchangedConfig.configurationTag,
+            Date(cooldownUntil),
+            unchangedConfig.discardRules,
+            unchangedConfig.configurationLifetimeMs,
+            expiryAnchor = cooldownAnchor
+        )
+        logger.i(
+            "Remote config HTTP 304 confirmed the cached rules; keeping them until the backoff ends " +
+                describeRemoteConfig(keptConfig)
+        )
+        store.store(keptConfig)
+        logState("remote config kept after failed 304", keptConfig)
+        return keptConfig
     }
 
     private fun currentInFlightRequest(): Future<RemoteConfig?>? = synchronized(requestLock) {
@@ -361,10 +516,14 @@ internal class RemoteConfigState(
     }
 
     internal companion object {
-        /** Long enough for Android to report a dropped network, short for a background thread. */
-        const val NETWORK_LOSS_GRACE_MS = 500L
+        /**
+         * Longest an event being delivered waits for an in-flight fetch when no valid config is
+         * cached. Short, so one slow fetch only delays the event that started it a little.
+         */
+        const val DELIVERY_WAIT_MS = 2_000L
 
-        val REFRESH_BUFFER_MS = TimeUnit.HOURS.toMillis(2)
+        /** Upper bound of the random delay before a device's first fetch. */
+        val FIRST_FETCH_JITTER_MAX_MS = TimeUnit.SECONDS.toMillis(10)
 
         /** Retry delay ceiling after the first failed fetch (k = 0). */
         val BACKOFF_BASE_MS = TimeUnit.MINUTES.toMillis(15)
@@ -380,20 +539,26 @@ internal class RemoteConfigState(
          * ```
          * ceiling = min(CAP, BASE * MULTIPLIER^k)
          * wait    = ceiling / 2 + random(0, ceiling / 2)
+         * wait    = min(CAP, max(wait, Retry-After))   when the server sent Retry-After
          * ```
+         *
+         * Retry-After can only lengthen the wait, never shorten it below the backoff.
          *
          * @param failureIndex `k`, the number of consecutive failures before this one
          * @param jitterMs fixed jitter for tests, clamped to `[0, ceiling / 2]`
+         * @param retryAfterMs the server's `Retry-After`, if it sent one
          */
         internal fun computeCooldown(
             failureIndex: Int,
             jitterMs: Long? = null,
-            nowMs: Long = System.currentTimeMillis()
+            nowMs: Long = System.currentTimeMillis(),
+            retryAfterMs: Long? = null
         ): CooldownComputation {
             val ceilingMs = backoffCeiling(failureIndex)
             val halfMs = ceilingMs / 2
             val jitter = (jitterMs ?: Random.Default.nextLong(0L, halfMs + 1)).coerceIn(0L, halfMs)
-            val durationMs = halfMs + jitter
+            val backoffMs = halfMs + jitter
+            val durationMs = maxOf(backoffMs, retryAfterMs ?: 0L).coerceAtMost(BACKOFF_CAP_MS)
             return CooldownComputation(
                 ceilingMs = ceilingMs,
                 durationMs = durationMs,
@@ -421,31 +586,5 @@ internal class RemoteConfigState(
             override fun isCancelled(): Boolean = false
             override fun isDone(): Boolean = true
         }
-    }
-}
-
-/**
- * Whether a failed request should be put down to a lost connection rather than the config
- * service. The socket error that ends a request usually arrives a few ms *before* Android reports
- * the network as gone (20-40 ms on a Galaxy A12 when Wi-Fi dropped), so a request that failed
- * without any response, while the device still looks online, checks once more after [graceMs].
- * An HTTP error means the service was reached and is always a failure.
- */
-// internal rather than private: a private top-level function called from the class needs a synthetic accessor
-internal fun connectionLost(
-    failedWithoutResponse: Boolean,
-    graceMs: Long,
-    isNetworkAvailable: () -> Boolean
-): Boolean = when {
-    !failedWithoutResponse -> false
-    !isNetworkAvailable() -> true
-    graceMs <= 0 -> false
-    else -> {
-        try {
-            Thread.sleep(graceMs)
-        } catch (ex: InterruptedException) {
-            Thread.currentThread().interrupt()
-        }
-        !isNetworkAvailable()
     }
 }

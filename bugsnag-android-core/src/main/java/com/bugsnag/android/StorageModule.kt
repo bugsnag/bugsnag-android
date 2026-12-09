@@ -8,8 +8,10 @@ import com.bugsnag.android.internal.ImmutableConfig
 import com.bugsnag.android.internal.TaskType
 import com.bugsnag.android.internal.dag.BackgroundDependencyModule
 import com.bugsnag.android.internal.dag.Provider
+import com.bugsnag.android.internal.remoteconfig.AndroidRemoteConfigClock
 import com.bugsnag.android.internal.remoteconfig.RemoteConfigState
 import com.bugsnag.android.internal.remoteconfig.RemoteConfigStore
+import com.bugsnag.android.internal.remoteconfig.remoteConfigScope
 import java.io.File
 
 /**
@@ -73,16 +75,25 @@ internal class StorageModule(
 
     val remoteConfigState = provider {
         val configDir = File(bugsnagDir.get(), "config")
+        // times config expiry and the backoff with the uptime clock, unaffected by date changes
+        val clock = AndroidRemoteConfigClock(appContext)
         RemoteConfigState(
             RemoteConfigStore(
                 configDir,
                 immutableConfig.versionCode ?: 0,
                 immutableConfig.logger,
-                cooldownDir = remoteConfigCooldownDir(appContext, configDir)
+                clock,
+                cooldownDir = remoteConfigCooldownDir(appContext, configDir),
+                scope = remoteConfigScope(
+                    immutableConfig.apiKey,
+                    immutableConfig.releaseStage,
+                    immutableConfig.endpoints.configuration
+                )
             ),
             immutableConfig,
             notifier,
             bgTaskService,
+            clock,
             deviceIdProvider = { deviceId.getOrNull()?.deviceId },
             networkAvailable = { connectivity?.hasNetworkConnection() ?: true }
         )
