@@ -1009,7 +1009,12 @@ static void JNI_NativeBridge_setInternalMetricsEnabled(JNIEnv *env,
   bsg_set_internal_metrics_enabled(enabled);
 }
 
-static void JNI_NativeBridge_synchronizeState(JNIEnv *env, jobject thiz) {
+bsg_sync_state_result
+bsg_synchronize_java_state(JNIEnv *env, bsg_java_state_fetcher fetch,
+                           int *attempts_made) {
+  if (attempts_made != NULL) {
+    *attempts_made = 0;
+  }
   // Collect the Java-side state BEFORE taking the lock: NativeInterface calls
   // can block on background executors (e.g. getDevice -> calculateFreeDisk on
   // the IO thread). Holding bsg_global_env_write_mutex across those calls
@@ -1022,14 +1027,18 @@ static void JNI_NativeBridge_synchronizeState(JNIEnv *env, jobject thiz) {
   for (int attempt = 1; attempt <= BSG_SYNC_STATE_MAX_ATTEMPTS; attempt++) {
     bsg_environment *bsg_env = request_env_write_lock();
     if (bsg_env == NULL) {
-      return;
+      return BSG_SYNC_STATE_NOT_APPLIED;
     }
     uint32_t generation = bsg_java_synced_state_generation;
     release_env_write_lock();
 
+    if (attempts_made != NULL) {
+      *attempts_made = attempt;
+    }
     bsg_event_java_state state;
-    bsg_fetch_event_java_state(env, &state);
+    fetch(env, &state);
 
+    bsg_sync_state_result result = BSG_SYNC_STATE_NOT_APPLIED;
     bool done = true;
     bsg_env = request_env_write_lock();
     if (bsg_env != NULL) {
@@ -1037,15 +1046,20 @@ static void JNI_NativeBridge_synchronizeState(JNIEnv *env, jobject thiz) {
       if (unchanged) {
         bsg_apply_event_java_state(env, &bsg_env->next_event, &state, true);
         bump_java_synced_state_generation();
+        result = BSG_SYNC_STATE_APPLIED;
       } else if (attempt == BSG_SYNC_STATE_MAX_ATTEMPTS) {
         // Final attempt and the state changed again while fetching (requires
         // continuous concurrent updates). Apply the fetched state rather than
-        // lose the sync entirely (e.g. root detection / build UUID), but never
-        // apply possibly-stale user or context: their setters keep them
-        // current, and restoring an old user would attach the wrong personal
-        // data to native crash reports.
+        // lose the sync entirely (e.g. root detection, device id), but never
+        // apply possibly-stale fields that have their own setter (user,
+        // context, version, buildUUID, releaseStage, inForeground,
+        // isLaunching, orientation): the setters keep them current. Restoring
+        // an old user would attach the wrong personal data, and restoring
+        // isLaunching=true after the launch period ended would make a later
+        // native crash count as a launch crash.
         bsg_apply_event_java_state(env, &bsg_env->next_event, &state, false);
         bump_java_synced_state_generation();
+        result = BSG_SYNC_STATE_APPLIED_EXCEPT_SETTER_OWNED;
       } else {
         done = false;
       }
@@ -1054,9 +1068,25 @@ static void JNI_NativeBridge_synchronizeState(JNIEnv *env, jobject thiz) {
 
     bsg_release_event_java_state(env, &state);
     if (done) {
-      return;
+      return result;
     }
   }
+  // unreachable: the final attempt always sets done
+  return BSG_SYNC_STATE_NOT_APPLIED;
+}
+
+static void JNI_NativeBridge_synchronizeState(JNIEnv *env, jobject thiz) {
+  bsg_synchronize_java_state(env, bsg_fetch_event_java_state, NULL);
+}
+
+bool bsg_next_event_is_launching(void) {
+  bsg_environment *bsg_env = request_env_write_lock();
+  if (bsg_env == NULL) {
+    return false;
+  }
+  bool is_launching = bsg_env->next_event.app.is_launching;
+  release_env_write_lock();
+  return is_launching;
 }
 
 static void JNI_NativeBridge_reportOutOfMemory(JNIEnv *env, jobject thiz,

@@ -31,14 +31,17 @@ void bsg_fetch_event_java_state(JNIEnv *env, bsg_event_java_state *state);
  * HashMaps/String returned by bsg_fetch_event_java_state and is safe to call
  * while holding the native environment write lock.
  *
- * When apply_user_context is false the user (id/name/email) and context are
- * left untouched. Use this when the fetched state may be stale: those fields
- * are kept current by their own setters, so stale personal data must never
- * overwrite them.
+ * When apply_setter_owned is false, every field that has its own NativeBridge
+ * setter is left untouched: user (id/name/email), context, app version,
+ * buildUUID, releaseStage, inForeground, isLaunching and device orientation.
+ * Use this when the fetched state may be stale. The setters keep those fields
+ * current, so stale data must never overwrite them. For example, restoring an
+ * old user would attach the wrong personal data, and restoring
+ * isLaunching=true would misreport a later crash as a launch crash.
  */
 void bsg_apply_event_java_state(JNIEnv *env, bugsnag_event *event,
                                 const bsg_event_java_state *state,
-                                bool apply_user_context);
+                                bool apply_setter_owned);
 
 /**
  * Release the local references held by a bsg_event_java_state.
