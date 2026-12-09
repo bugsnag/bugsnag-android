@@ -1,10 +1,12 @@
 # Changelog
 
-## TBD
+## 6.28.2 (2026-12-09)
 
 ### Bug Fixes
 
-* Corrected the warning logged when an `OnErrorCallback` throws an exception, which previously named `OnBreadcrumbCallback`. [#2464](https://github.com/bugsnag/bugsnag-android/issues/2464)
+* Corrected the warning logged when an `OnErrorCallback` throws an exception, which previously named `OnBreadcrumbCallback`. [#2469](https://github.com/bugsnag/bugsnag-android/issues/2469)
+* **Launch crash detection**: `LastRunInfo.consecutiveLaunchCrashes` now goes back to 0 when the app crashes after the launch period, so a later crash no longer carries an old run of launch crashes forward. This applies to both JVM and native (NDK) crashes. [#2474](https://github.com/bugsnag/bugsnag-android/pull/2474)
+* **NDK**: Fixed a native crash (SIGSEGV) when callback counts were set up before the NDK plugin finished installing, for example when credential-encrypted storage is locked during direct boot. Callback count updates now hold the environment write lock, and JNI local references and strings are released. [#2473](https://github.com/bugsnag/bugsnag-android/pull/2473)
 
 ## 6.28.1 (2026-11-05)
 
