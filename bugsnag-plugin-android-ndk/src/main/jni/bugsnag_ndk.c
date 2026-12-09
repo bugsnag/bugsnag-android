@@ -927,6 +927,13 @@ done:
 
 static void JNI_NativeBridge_initCallbackCounts(JNIEnv *env, jobject thiz,
                                                 jobject counts) {
+  // NativeBridge.install() may never have run (e.g. the NDK directory could
+  // not be created because credential-encrypted storage is locked during
+  // direct boot), in which case there is no environment to write into.
+  if (bsg_global_env == NULL) {
+    return;
+  }
+
   jobject entrySet =
       bsg_safe_call_object_method(env, counts, bsg_jni_cache->Map_entrySet);
   jobject iterator =
@@ -941,11 +948,25 @@ static void JNI_NativeBridge_initCallbackCounts(JNIEnv *env, jobject thiz,
     jobject value = bsg_safe_call_object_method(
         env, entry, bsg_jni_cache->MapEntry_getValue);
     const char *nameString = bsg_safe_get_string_utf_chars(env, name);
-    jint intValue =
-        (jint)bsg_safe_call_int_method(env, value, bsg_jni_cache->Int_intValue);
-    bsg_set_callback_count(&bsg_global_env->next_event, nameString,
-                           (int32_t)intValue);
+    if (nameString != NULL) {
+      jint intValue = (jint)bsg_safe_call_int_method(
+          env, value, bsg_jni_cache->Int_intValue);
+      // the lock is held only for the write, never across the Java calls
+      bsg_environment *bsg_env = request_env_write_lock();
+      if (bsg_env != NULL) {
+        bsg_set_callback_count(&bsg_env->next_event, nameString,
+                               (int32_t)intValue);
+        release_env_write_lock();
+      }
+      bsg_safe_release_string_utf_chars(env, name, nameString);
+    }
+    bsg_safe_delete_local_ref(env, value);
+    bsg_safe_delete_local_ref(env, name);
+    bsg_safe_delete_local_ref(env, entry);
   }
+
+  bsg_safe_delete_local_ref(env, iterator);
+  bsg_safe_delete_local_ref(env, entrySet);
 }
 
 static void JNI_NativeBridge_notifyAddCallback(JNIEnv *env, jobject thiz,
