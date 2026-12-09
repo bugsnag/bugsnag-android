@@ -7,6 +7,10 @@
 * Corrected the warning logged when an `OnErrorCallback` throws an exception, which previously named `OnBreadcrumbCallback`. [#2469](https://github.com/bugsnag/bugsnag-android/issues/2469)
 * **Launch crash detection**: `LastRunInfo.consecutiveLaunchCrashes` now goes back to 0 when the app crashes after the launch period, so a later crash no longer carries an old run of launch crashes forward. This applies to both JVM and native (NDK) crashes. [#2474](https://github.com/bugsnag/bugsnag-android/pull/2474)
 * **NDK**: Fixed a native crash (SIGSEGV) when callback counts were set up before the NDK plugin finished installing, for example when credential-encrypted storage is locked during direct boot. Callback count updates now hold the environment write lock, and JNI local references and strings are released. [#2473](https://github.com/bugsnag/bugsnag-android/pull/2473)
+* **NDK**: Fixed startup ANRs caused by holding the native state lock while syncing Java state. `synchronizeState` now reads app, device and user data from the JVM without the lock, so breadcrumbs and other native updates on the main thread are no longer blocked. If a setter changes the state while it is being read, the read is retried. [#2470](https://github.com/bugsnag/bugsnag-android/pull/2470)
+* **Remote Config**: Remote config requests now run on a dedicated `Bugsnag Remote Config thread` (new `TaskType.REMOTE_CONFIG`) instead of the shared IO thread, so a slow or stalled request can no longer delay other IO work. [#2470](https://github.com/bugsnag/bugsnag-android/pull/2470)
+* **Remote Config**: Each remote config request now has a 15-second overall deadline, after which the connection is closed, because socket timeouts are not always honoured during the TLS handshake. [#2470](https://github.com/bugsnag/bugsnag-android/pull/2470)
+* **Free disk space**: Calculating free disk space now waits at most 1 second for the IO thread, and uses the last known value if it times out. [#2470](https://github.com/bugsnag/bugsnag-android/pull/2470)
 
 ## 6.28.1 (2026-11-05)
 
