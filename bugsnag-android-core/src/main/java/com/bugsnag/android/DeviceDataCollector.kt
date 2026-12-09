@@ -268,10 +268,18 @@ internal class DeviceDataCollector(
 
         val result = runCatching { task.get(FREE_DISK_TIMEOUT_MS, TimeUnit.MILLISECONDS) }
         result.onSuccess { freeDisk -> lastKnownFreeDisk = freeDisk }
-        if (result.exceptionOrNull() is TimeoutException) {
-            // don't leave stale lookups queued behind the slow task
-            task.cancel(false)
-            logger.d("Timed out calculating free disk space, using last known value")
+        when (result.exceptionOrNull()) {
+            is TimeoutException -> {
+                // don't leave stale lookups queued behind the slow task
+                task.cancel(false)
+                logger.d("Timed out calculating free disk space, using last known value")
+            }
+            is InterruptedException -> {
+                // Future.get() clears the interrupt flag when it throws: restore it so the
+                // caller (and its executor) can still see that this thread was interrupted
+                java.lang.Thread.currentThread().interrupt()
+                task.cancel(false)
+            }
         }
         return result.getOrDefault(lastKnownFreeDisk)
     }

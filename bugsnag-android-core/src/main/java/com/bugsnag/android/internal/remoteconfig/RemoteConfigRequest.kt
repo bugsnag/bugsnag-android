@@ -29,7 +29,9 @@ internal class RemoteConfigRequest(
     private val releaseStage: String?,
     private val packageName: String?,
     private val remoteConfig: RemoteConfig?,
-    private val logger: Logger
+    private val logger: Logger,
+    @VisibleForTesting
+    private val requestDeadlineMs: Long = REQUEST_DEADLINE_MS
 ) {
     constructor(
         config: ImmutableConfig,
@@ -129,10 +131,10 @@ internal class RemoteConfigRequest(
         return try {
             deadlineExecutor.schedule(
                 {
-                    logger.w("Remote config request exceeded ${REQUEST_DEADLINE_MS}ms; aborting")
+                    logger.w("Remote config request exceeded ${requestDeadlineMs}ms; aborting")
                     connection.disconnect()
                 },
-                REQUEST_DEADLINE_MS,
+                requestDeadlineMs,
                 TimeUnit.MILLISECONDS
             )
         } catch (exc: Exception) {
