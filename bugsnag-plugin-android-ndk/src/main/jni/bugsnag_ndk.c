@@ -155,10 +155,8 @@ static void JNI_NativeBridge_disableCrashReporting(JNIEnv *env, jobject _this) {
 void bsg_update_next_run_info(bsg_environment *env) {
   bool launching = env->next_event.app.is_launching;
   char *crashed_value = launching ? "true" : "false";
-  int launch_crashes = env->consecutive_launch_crashes;
-  if (launching) {
-    launch_crashes += 1;
-  }
+  // a crash during launch extends the streak; one after launch breaks it
+  int launch_crashes = launching ? env->consecutive_launch_crashes + 1 : 0;
   sprintf(env->next_last_run_info,
           "consecutiveLaunchCrashes=%d\ncrashed=true\ncrashedDuringLaunch=%s",
           launch_crashes, crashed_value);

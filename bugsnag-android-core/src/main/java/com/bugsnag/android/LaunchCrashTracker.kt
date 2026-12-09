@@ -40,4 +40,15 @@ internal class LaunchCrashTracker @JvmOverloads constructor(
     }
 
     fun isLaunching() = launching.get()
+
+    internal companion object {
+        /**
+         * The consecutive launch crash count to record when the app crashes. A crash during the
+         * launch period extends the streak; a crash after it breaks the streak, so the count
+         * goes back to 0.
+         */
+        @JvmStatic
+        fun consecutiveLaunchCrashes(previousCount: Int, crashedDuringLaunch: Boolean): Int =
+            if (crashedDuringLaunch) previousCount + 1 else 0
+    }
 }
