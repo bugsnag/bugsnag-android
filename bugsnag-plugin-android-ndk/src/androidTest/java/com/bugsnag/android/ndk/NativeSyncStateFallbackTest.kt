@@ -5,7 +5,7 @@ import org.junit.Test
 /**
  * Verifies the final-retry fallback of NativeBridge.synchronizeState: Java state that may be
  * stale must not overwrite fields that their own setters keep current (isLaunching,
- * inForeground, version, buildUUID, releaseStage, orientation, context and user), while
+ * inForeground, durationInForeground, version, buildUUID, releaseStage, orientation, context and user), while
  * fields without a setter are still synced. See test_java_state.c.
  *
  * Each setter-owned value below is "stale" and differs from the current value that the native
@@ -33,6 +33,7 @@ class NativeSyncStateFallbackTest {
             // setter-owned (stale)
             "isLaunching" to true,
             "inForeground" to true,
+            "durationInForeground" to 500L,
             "version" to "1.0.0",
             "buildUUID" to "stale-uuid",
             "releaseStage" to "development",
@@ -42,7 +43,6 @@ class NativeSyncStateFallbackTest {
             "type" to "android",
             "versionCode" to 42L,
             "duration" to 1000L,
-            "durationInForeground" to 500L,
             "name" to "Example",
             "processName" to "com.example.app",
             "memoryLimit" to 1024L

@@ -154,9 +154,9 @@ exit:
 
 /**
  * When apply_setter_owned is false, the fields that have their own
- * NativeBridge setter (buildUUID, inForeground, isLaunching, releaseStage,
- * version) are left untouched so that possibly-stale data cannot overwrite a
- * newer value written by the setter.
+ * NativeBridge setter (buildUUID, durationInForeground, inForeground,
+ * isLaunching, releaseStage, version) are left untouched so that possibly-stale
+ * data cannot overwrite a newer value written by the setter.
  */
 static void apply_app_data(JNIEnv *env, bugsnag_event *event, jobject data,
                            bool apply_setter_owned) {
@@ -171,8 +171,11 @@ static void apply_app_data(JNIEnv *env, bugsnag_event *event, jobject data,
                           sizeof(event->app.build_uuid));
   }
   event->app.duration_ms_offset = get_map_value_long(env, data, "duration");
-  event->app.duration_in_foreground_ms_offset =
-      get_map_value_long(env, data, "durationInForeground");
+  if (apply_setter_owned) {
+    // updateInForeground resets this offset when the app leaves the foreground
+    event->app.duration_in_foreground_ms_offset =
+        get_map_value_long(env, data, "durationInForeground");
+  }
 
   copy_map_value_string(env, data, "id", event->app.id, sizeof(event->app.id));
   if (apply_setter_owned) {

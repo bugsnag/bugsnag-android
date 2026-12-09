@@ -58,10 +58,11 @@ internal class DeviceDataCollector(
 
     /**
      * The most recent successfully calculated free disk value, returned when the IO executor
-     * cannot answer within [FREE_DISK_TIMEOUT_MS].
+     * cannot answer within [FREE_DISK_TIMEOUT_MS]. `null` until the first lookup succeeds, so an
+     * unknown value is never reported as 0 bytes free.
      */
     @Volatile
-    private var lastKnownFreeDisk: Long = 0L
+    private var lastKnownFreeDisk: Long? = null
 
     init {
         val map = mutableMapOf<String, Any>()
@@ -253,10 +254,11 @@ internal class DeviceDataCollector(
      * The lookup runs on the IO executor, which may be busy with slow work (such as a network
      * request). This method is called from paths that must not block indefinitely (including
      * NDK state synchronization), so the wait is bounded by [FREE_DISK_TIMEOUT_MS] and the last
-     * known value is returned if the IO executor does not respond in time.
+     * known value is returned if the IO executor does not respond in time, or `null` if no
+     * lookup has succeeded yet.
      */
     @SuppressLint("UsableSpace")
-    fun calculateFreeDisk(): Long {
+    fun calculateFreeDisk(): Long? {
         // for this specific case we want the currently usable space, not
         // StorageManager#allocatableBytes() as the UsableSpace lint inspection suggests
         val task = runCatching {
@@ -272,7 +274,7 @@ internal class DeviceDataCollector(
             is TimeoutException -> {
                 // don't leave stale lookups queued behind the slow task
                 task.cancel(false)
-                logger.d("Timed out calculating free disk space, using last known value")
+                logger.d("Timed out calculating free disk space, using last known value: $lastKnownFreeDisk")
             }
             is InterruptedException -> {
                 // Future.get() clears the interrupt flag when it throws: restore it so the
