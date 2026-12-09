@@ -9,6 +9,7 @@
 
 #include "event.h"
 #include "include/bugsnag.h"
+#include "metadata.h"
 #include "utils/logger.h"
 #include "utils/stack_unwinder.h"
 
@@ -109,6 +110,43 @@ bool bsg_begin_handling_crash();
  * Let the system know that you've finished handling the crash.
  */
 void bsg_finish_handling_crash();
+
+/** Fetches the Java-side event state: see bsg_fetch_event_java_state */
+typedef void (*bsg_java_state_fetcher)(JNIEnv *env,
+                                       bsg_event_java_state *state);
+
+typedef enum {
+  /** Bugsnag is not installed, so there was nothing to update */
+  BSG_SYNC_STATE_NOT_APPLIED,
+  /** The fetched state was applied in full */
+  BSG_SYNC_STATE_APPLIED,
+  /**
+   * Setters kept changing the state on every attempt, so only the fields
+   * without their own setter were applied (see bsg_apply_event_java_state)
+   */
+  BSG_SYNC_STATE_APPLIED_EXCEPT_SETTER_OWNED,
+} bsg_sync_state_result;
+
+/**
+ * Copies the Java-side state into the next native event (the work of
+ * NativeBridge.synchronizeState). The state is fetched with [fetch] while the
+ * environment lock is NOT held. If a setter changes the state during the fetch,
+ * the fetched state may be stale, so it is discarded and fetched again, for up
+ * to three attempts in total.
+ *
+ * [fetch] is a parameter so that tests can simulate setters running
+ * concurrently with the fetch. [attempts_made] (optional) receives the number
+ * of fetches made.
+ */
+bsg_sync_state_result bsg_synchronize_java_state(JNIEnv *env,
+                                                 bsg_java_state_fetcher fetch,
+                                                 int *attempts_made);
+
+/**
+ * Returns the isLaunching value of the next native event, or false if Bugsnag
+ * is not installed. Intended for tests.
+ */
+bool bsg_next_event_is_launching(void);
 
 #ifdef __cplusplus
 }

@@ -50,6 +50,24 @@ static void release_env_write_lock(void) {
   pthread_mutex_unlock(&bsg_global_env_write_mutex);
 }
 
+/**
+ * Incremented (while holding bsg_global_env_write_mutex) whenever a field that
+ * JNI_NativeBridge_synchronizeState also writes is changed. synchronizeState
+ * fetches Java state without holding the lock, so it uses this to detect that a
+ * newer value was written in the meantime and avoid overwriting it with stale
+ * data (e.g. restoring a previous user after clearUser()).
+ */
+static uint32_t bsg_java_synced_state_generation = 0;
+
+/** Must be called while holding bsg_global_env_write_mutex */
+static void bump_java_synced_state_generation(void) {
+  bsg_java_synced_state_generation++;
+}
+
+/** Number of fetch/apply attempts made by synchronizeState before giving up
+ * on detecting concurrent updates */
+#define BSG_SYNC_STATE_MAX_ATTEMPTS 3
+
 void bugsnag_add_on_error(bsg_on_error on_error) {
   if (bsg_global_env != NULL) {
     bsg_global_env->on_error = on_error;
@@ -137,10 +155,8 @@ static void JNI_NativeBridge_disableCrashReporting(JNIEnv *env, jobject _this) {
 void bsg_update_next_run_info(bsg_environment *env) {
   bool launching = env->next_event.app.is_launching;
   char *crashed_value = launching ? "true" : "false";
-  int launch_crashes = env->consecutive_launch_crashes;
-  if (launching) {
-    launch_crashes += 1;
-  }
+  // a crash during launch extends the streak; one after launch breaks it
+  int launch_crashes = launching ? env->consecutive_launch_crashes + 1 : 0;
   sprintf(env->next_last_run_info,
           "consecutiveLaunchCrashes=%d\ncrashed=true\ncrashedDuringLaunch=%s",
           launch_crashes, crashed_value);
@@ -393,6 +409,7 @@ static void JNI_NativeBridge_updateAppVersion(JNIEnv *env, jobject _this,
     goto end;
   }
   bugsnag_app_set_version(&bsg_env->next_event, value);
+  bump_java_synced_state_generation();
   release_env_write_lock();
 end:
   bsg_safe_release_string_utf_chars(env, new_value, value);
@@ -409,6 +426,7 @@ static void JNI_NativeBridge_updateBuildUUID(JNIEnv *env, jobject _this,
     goto end;
   }
   bugsnag_app_set_build_uuid(&bsg_env->next_event, value);
+  bump_java_synced_state_generation();
   release_env_write_lock();
 end:
   bsg_safe_release_string_utf_chars(env, new_value, value);
@@ -425,6 +443,7 @@ static void JNI_NativeBridge_updateContext(JNIEnv *env, jobject _this,
     goto end;
   }
   bugsnag_event_set_context(&bsg_env->next_event, value);
+  bump_java_synced_state_generation();
   release_env_write_lock();
 end:
   if (new_value != NULL) {
@@ -477,6 +496,7 @@ static void JNI_NativeBridge_updateInForeground(JNIEnv *env, jobject _this,
     bsg_env->foreground_start_time = 0;
     bsg_env->next_event.app.duration_in_foreground_ms_offset = 0;
   }
+  bump_java_synced_state_generation();
   release_env_write_lock();
   if (activity_ != NULL) {
     bsg_safe_release_string_utf_chars(env, activity_, activity);
@@ -491,6 +511,7 @@ static void JNI_NativeBridge_updateIsLaunching(JNIEnv *env, jobject _this,
   }
   bugsnag_app_set_is_launching(&bsg_env->next_event, new_value);
   bsg_update_next_run_info(bsg_env);
+  bump_java_synced_state_generation();
   release_env_write_lock();
 }
 
@@ -534,6 +555,7 @@ static void JNI_NativeBridge_updateOrientation(JNIEnv *env, jobject _this,
     goto end;
   }
   bugsnag_device_set_orientation(&bsg_env->next_event, value);
+  bump_java_synced_state_generation();
   release_env_write_lock();
 end:
   if (new_value != NULL) {
@@ -552,6 +574,7 @@ static void JNI_NativeBridge_updateReleaseStage(JNIEnv *env, jobject _this,
     goto end;
   }
   bugsnag_app_set_release_stage(&bsg_env->next_event, value);
+  bump_java_synced_state_generation();
   release_env_write_lock();
 end:
   if (new_value != NULL) {
@@ -573,6 +596,7 @@ static void JNI_NativeBridge_updateUserId(JNIEnv *env, jobject _this,
   bugsnag_event *event = &bsg_env->next_event;
   bugsnag_user user = bugsnag_event_get_user(event);
   bugsnag_event_set_user(event, value, user.email, user.name);
+  bump_java_synced_state_generation();
   release_env_write_lock();
 end:
   if (new_value != NULL) {
@@ -594,6 +618,7 @@ static void JNI_NativeBridge_updateUserName(JNIEnv *env, jobject _this,
   bugsnag_event *event = &bsg_env->next_event;
   bugsnag_user user = bugsnag_event_get_user(event);
   bugsnag_event_set_user(event, user.id, user.email, value);
+  bump_java_synced_state_generation();
   release_env_write_lock();
 end:
   if (new_value != NULL) {
@@ -615,6 +640,7 @@ static void JNI_NativeBridge_updateUserEmail(JNIEnv *env, jobject _this,
   bugsnag_event *event = &bsg_env->next_event;
   bugsnag_user user = bugsnag_event_get_user(event);
   bugsnag_event_set_user(event, user.id, value, user.name);
+  bump_java_synced_state_generation();
   release_env_write_lock();
 end:
   if (new_value != NULL) {
@@ -901,6 +927,13 @@ done:
 
 static void JNI_NativeBridge_initCallbackCounts(JNIEnv *env, jobject thiz,
                                                 jobject counts) {
+  // NativeBridge.install() may never have run (e.g. the NDK directory could
+  // not be created because credential-encrypted storage is locked during
+  // direct boot), in which case there is no environment to write into.
+  if (bsg_global_env == NULL) {
+    return;
+  }
+
   jobject entrySet =
       bsg_safe_call_object_method(env, counts, bsg_jni_cache->Map_entrySet);
   jobject iterator =
@@ -915,11 +948,25 @@ static void JNI_NativeBridge_initCallbackCounts(JNIEnv *env, jobject thiz,
     jobject value = bsg_safe_call_object_method(
         env, entry, bsg_jni_cache->MapEntry_getValue);
     const char *nameString = bsg_safe_get_string_utf_chars(env, name);
-    jint intValue =
-        (jint)bsg_safe_call_int_method(env, value, bsg_jni_cache->Int_intValue);
-    bsg_set_callback_count(&bsg_global_env->next_event, nameString,
-                           (int32_t)intValue);
+    if (nameString != NULL) {
+      jint intValue = (jint)bsg_safe_call_int_method(
+          env, value, bsg_jni_cache->Int_intValue);
+      // the lock is held only for the write, never across the Java calls
+      bsg_environment *bsg_env = request_env_write_lock();
+      if (bsg_env != NULL) {
+        bsg_set_callback_count(&bsg_env->next_event, nameString,
+                               (int32_t)intValue);
+        release_env_write_lock();
+      }
+      bsg_safe_release_string_utf_chars(env, name, nameString);
+    }
+    bsg_safe_delete_local_ref(env, value);
+    bsg_safe_delete_local_ref(env, name);
+    bsg_safe_delete_local_ref(env, entry);
   }
+
+  bsg_safe_delete_local_ref(env, iterator);
+  bsg_safe_delete_local_ref(env, entrySet);
 }
 
 static void JNI_NativeBridge_notifyAddCallback(JNIEnv *env, jobject thiz,
@@ -962,15 +1009,84 @@ static void JNI_NativeBridge_setInternalMetricsEnabled(JNIEnv *env,
   bsg_set_internal_metrics_enabled(enabled);
 }
 
-static void JNI_NativeBridge_synchronizeState(JNIEnv *env, jobject thiz) {
-  bsg_environment *bsg_env = request_env_write_lock();
-
-  if (bsg_env == NULL) {
-    return;
+bsg_sync_state_result bsg_synchronize_java_state(JNIEnv *env,
+                                                 bsg_java_state_fetcher fetch,
+                                                 int *attempts_made) {
+  if (attempts_made != NULL) {
+    *attempts_made = 0;
   }
+  // Collect the Java-side state BEFORE taking the lock: NativeInterface calls
+  // can block on background executors (e.g. getDevice -> calculateFreeDisk on
+  // the IO thread). Holding bsg_global_env_write_mutex across those calls
+  // blocks every other native state update, including breadcrumbs on the main
+  // thread, which causes ANRs.
+  //
+  // Because the fetch is unlocked, a dedicated setter (updateUserId,
+  // updateIsLaunching, ...) may write a newer value before we apply. If the
+  // generation counter changed we discard the fetched (stale) state and retry.
+  for (int attempt = 1; attempt <= BSG_SYNC_STATE_MAX_ATTEMPTS; attempt++) {
+    bsg_environment *bsg_env = request_env_write_lock();
+    if (bsg_env == NULL) {
+      return BSG_SYNC_STATE_NOT_APPLIED;
+    }
+    uint32_t generation = bsg_java_synced_state_generation;
+    release_env_write_lock();
 
-  bsg_populate_event(env, &bsg_env->next_event);
+    if (attempts_made != NULL) {
+      *attempts_made = attempt;
+    }
+    bsg_event_java_state state;
+    fetch(env, &state);
+
+    bsg_sync_state_result result = BSG_SYNC_STATE_NOT_APPLIED;
+    bool done = true;
+    bsg_env = request_env_write_lock();
+    if (bsg_env != NULL) {
+      bool unchanged = generation == bsg_java_synced_state_generation;
+      if (unchanged) {
+        bsg_apply_event_java_state(env, &bsg_env->next_event, &state, true);
+        bump_java_synced_state_generation();
+        result = BSG_SYNC_STATE_APPLIED;
+      } else if (attempt == BSG_SYNC_STATE_MAX_ATTEMPTS) {
+        // Final attempt and the state changed again while fetching (requires
+        // continuous concurrent updates). Apply the fetched state rather than
+        // lose the sync entirely (e.g. root detection, device id), but never
+        // apply possibly-stale fields that have their own setter (user,
+        // context, version, buildUUID, releaseStage, inForeground,
+        // durationInForeground, isLaunching, orientation): the setters keep
+        // them current. Restoring an old user would attach the wrong personal
+        // data, and restoring isLaunching=true after the launch period ended
+        // would make a later native crash count as a launch crash.
+        bsg_apply_event_java_state(env, &bsg_env->next_event, &state, false);
+        bump_java_synced_state_generation();
+        result = BSG_SYNC_STATE_APPLIED_EXCEPT_SETTER_OWNED;
+      } else {
+        done = false;
+      }
+      release_env_write_lock();
+    }
+
+    bsg_release_event_java_state(env, &state);
+    if (done) {
+      return result;
+    }
+  }
+  // unreachable: the final attempt always sets done
+  return BSG_SYNC_STATE_NOT_APPLIED;
+}
+
+static void JNI_NativeBridge_synchronizeState(JNIEnv *env, jobject thiz) {
+  bsg_synchronize_java_state(env, bsg_fetch_event_java_state, NULL);
+}
+
+bool bsg_next_event_is_launching(void) {
+  bsg_environment *bsg_env = request_env_write_lock();
+  if (bsg_env == NULL) {
+    return false;
+  }
+  bool is_launching = bsg_env->next_event.app.is_launching;
   release_env_write_lock();
+  return is_launching;
 }
 
 static void JNI_NativeBridge_reportOutOfMemory(JNIEnv *env, jobject thiz,
