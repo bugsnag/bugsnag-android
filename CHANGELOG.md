@@ -10,7 +10,7 @@
 * **NDK**: Fixed startup ANRs caused by holding the native state lock while syncing Java state. `synchronizeState` now reads app, device and user data from the JVM without the lock, so breadcrumbs and other native updates on the main thread are no longer blocked. If a setter changes the state while it is being read, the read is retried. [#2470](https://github.com/bugsnag/bugsnag-android/pull/2470)
 * **Remote Config**: Remote config requests now run on a dedicated `Bugsnag Remote Config thread` (new `TaskType.REMOTE_CONFIG`) instead of the shared IO thread, so a slow or stalled request can no longer delay other IO work. [#2470](https://github.com/bugsnag/bugsnag-android/pull/2470)
 * **Remote Config**: Each remote config request now has a 15-second overall deadline, after which the connection is closed, because socket timeouts are not always honoured during the TLS handshake. [#2470](https://github.com/bugsnag/bugsnag-android/pull/2470)
-* **Free disk space**: Calculating free disk space now waits at most 1 second for the IO thread, and uses the last known value if it times out. [#2470](https://github.com/bugsnag/bugsnag-android/pull/2470)
+* **Free disk space**: Calculating free disk space now waits at most 1 second for the IO thread. If it times out, the last known value is used, or `freeDisk` is left unset if no lookup has succeeded yet, instead of reporting 0. [#2470](https://github.com/bugsnag/bugsnag-android/pull/2470)
 
 ## 6.28.1 (2026-11-05)
 

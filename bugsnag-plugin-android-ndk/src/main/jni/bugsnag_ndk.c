@@ -1053,10 +1053,10 @@ bsg_sync_state_result bsg_synchronize_java_state(JNIEnv *env,
         // lose the sync entirely (e.g. root detection, device id), but never
         // apply possibly-stale fields that have their own setter (user,
         // context, version, buildUUID, releaseStage, inForeground,
-        // isLaunching, orientation): the setters keep them current. Restoring
-        // an old user would attach the wrong personal data, and restoring
-        // isLaunching=true after the launch period ended would make a later
-        // native crash count as a launch crash.
+        // durationInForeground, isLaunching, orientation): the setters keep
+        // them current. Restoring an old user would attach the wrong personal
+        // data, and restoring isLaunching=true after the launch period ended
+        // would make a later native crash count as a launch crash.
         bsg_apply_event_java_state(env, &bsg_env->next_event, &state, false);
         bump_java_synced_state_generation();
         result = BSG_SYNC_STATE_APPLIED_EXCEPT_SETTER_OWNED;

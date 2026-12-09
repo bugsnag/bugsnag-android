@@ -40,6 +40,8 @@ static bugsnag_event *create_current_event(void) {
   bsg_strncpy(event->app.release_stage, "production",
               sizeof(event->app.release_stage));
   event->app.in_foreground = false;
+  // updateInForeground(false) resets the foreground duration offset
+  event->app.duration_in_foreground_ms_offset = 0;
   event->app.is_launching = false;
 
   bsg_strncpy(event->device.orientation, "landscape",
@@ -72,6 +74,7 @@ TEST fallback_preserves_setter_owned_fields(void) {
   // setter-owned fields keep their newer values
   ASSERT_FALSE(event->app.is_launching);
   ASSERT_FALSE(event->app.in_foreground);
+  ASSERT_EQ(0, event->app.duration_in_foreground_ms_offset);
   ASSERT_STR_EQ("2.0.0", event->app.version);
   ASSERT_STR_EQ("current-uuid", event->app.build_uuid);
   ASSERT_STR_EQ("production", event->app.release_stage);
@@ -95,6 +98,7 @@ TEST full_apply_overwrites_setter_owned_fields(void) {
 
   ASSERT(event->app.is_launching);
   ASSERT(event->app.in_foreground);
+  ASSERT_EQ(500, event->app.duration_in_foreground_ms_offset);
   ASSERT_STR_EQ("1.0.0", event->app.version);
   ASSERT_STR_EQ("stale-uuid", event->app.build_uuid);
   ASSERT_STR_EQ("development", event->app.release_stage);

@@ -33,7 +33,8 @@ void bsg_fetch_event_java_state(JNIEnv *env, bsg_event_java_state *state);
  *
  * When apply_setter_owned is false, every field that has its own NativeBridge
  * setter is left untouched: user (id/name/email), context, app version,
- * buildUUID, releaseStage, inForeground, isLaunching and device orientation.
+ * buildUUID, releaseStage, inForeground, durationInForeground, isLaunching and
+ * device orientation.
  * Use this when the fetched state may be stale. The setters keep those fields
  * current, so stale data must never overwrite them. For example, restoring an
  * old user would attach the wrong personal data, and restoring
