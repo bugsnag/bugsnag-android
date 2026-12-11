@@ -18,5 +18,9 @@ gradlePlugin {
 
 dependencies {
     compileOnly(gradleApi())
-    implementation(libs.android.gradle.api)
+    implementation(libs.android.gradle.api) {
+        // Since AGP 9, gradle-api has a runtime dependency on the full AGP plugin. Leaking it
+        // onto the build script classpath clashes with the versioned plugins { } declarations.
+        exclude(group = "com.android.tools.build", module = "gradle")
+    }
 }

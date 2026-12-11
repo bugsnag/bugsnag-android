@@ -4,8 +4,9 @@ This contains information on first-time setup required to develop bugsnag-androi
 
 ## Pre-requisites
 
-- Java 11 JDK, this can be installed with [sdkman](https://sdkman.io/)
-    - If using Apple silicon, use Zulu 11.0.18 `sdk install java 11.0.18-zulu`
+- Java 17 JDK (the version CI uses), this can be installed with [sdkman](https://sdkman.io/)
+    - If using Apple silicon, use a Zulu 17 build (`sdk list java` shows the available `17.x-zulu` identifiers)
+    - Newer JDKs (20+) fail the build: their `javac` warns that Java 8 source/target is obsolete, and the build treats Java warnings as errors
 - A working [git](https://git-scm.com/) installation
 - A ruby installation (can be skipped until running E2E tests)
 - A docker installation (only for E2E tests/debugging CI images)
