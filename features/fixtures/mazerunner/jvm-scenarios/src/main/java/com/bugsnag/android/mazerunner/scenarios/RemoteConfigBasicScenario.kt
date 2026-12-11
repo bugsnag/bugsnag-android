@@ -8,6 +8,7 @@ import com.bugsnag.android.DeliveryParams
 import com.bugsnag.android.DeliveryStatus
 import com.bugsnag.android.EndpointConfiguration
 import com.bugsnag.android.EventPayload
+import com.bugsnag.android.JavaHooks
 import com.bugsnag.android.Session
 import com.bugsnag.android.createDefaultDelivery
 import com.bugsnag.android.mazerunner.CiLog
@@ -29,7 +30,10 @@ class RemoteConfigBasicScenario(
 ) : Scenario(config, context, eventMetadata) {
 
     companion object {
-        /** Covers the SDK's random 0-10 s delay before a device's first fetch, plus the request. */
+        /**
+         * Covers the config request. The SDK's random 0-60 s delay before each fetch is turned
+         * off for this scenario (see init), so the fetch starts as soon as an error is handled.
+         */
         private const val TIMEOUT_SECONDS = 25L
         private const val UNHANDLED_DELAY_MS = 2000L
         private const val REMOTE_CONFIG_POLL_INTERVAL_MS = 100L
@@ -50,6 +54,9 @@ class RemoteConfigBasicScenario(
     private val waitForAllDiscardRule = eventMetadata == "await-all-discard-rule"
 
     init {
+        // no random delay before remote config fetches, so the scenario stays fast and reliable
+        JavaHooks.setRemoteConfigFetchDelay(0L)
+
         config.addOnSend { event ->
             if (event.errors.firstOrNull()?.errorMessage == PRIMING_ERROR_MESSAGE) {
                 return@addOnSend false

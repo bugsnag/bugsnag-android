@@ -2,7 +2,6 @@ package com.bugsnag.android.internal
 
 import com.bugsnag.android.CallbackState
 import com.bugsnag.android.DeliveryStatus
-import com.bugsnag.android.DeliveryStrategy
 import com.bugsnag.android.EventPayload
 import com.bugsnag.android.internal.remoteconfig.RemoteConfigState
 
@@ -12,21 +11,25 @@ internal class DeliveryPipeline(
     val config: ImmutableConfig,
 ) {
     fun deliverEventPayload(payload: EventPayload): DeliveryStatus? {
-        // Remote config is only fetched in response to an error. Scheduling never blocks: it is
-        // skipped when the cached config is fresh, a cooldown is active or a fetch is in flight.
-        scheduleRemoteConfigRefresh()
+        try {
+            if (!retainPayload(payload)) {
+                return null
+            }
 
-        if (!retainPayload(payload)) {
-            return null
+            getDiscardStatus(payload)?.let {
+                return it
+            }
+
+            val deliveryParams = config.getErrorApiDeliveryParams(payload)
+            val delivery = config.delivery
+            return delivery.deliver(payload, deliveryParams)
+        } finally {
+            // Remote config is only fetched in response to an error, and only once that error has
+            // been handled (sent, discarded or dropped by an OnSendCallback): an error never waits
+            // for a fetch. Scheduling never blocks: it is skipped when the cached config is fresh,
+            // a cooldown is active, there is no network or a fetch is already in flight.
+            scheduleRemoteConfigRefresh()
         }
-
-        getDiscardStatus(payload)?.let {
-            return it
-        }
-
-        val deliveryParams = config.getErrorApiDeliveryParams(payload)
-        val delivery = config.delivery
-        return delivery.deliver(payload, deliveryParams)
     }
 
     private fun retainPayload(payload: EventPayload): Boolean {
@@ -45,15 +48,9 @@ internal class DeliveryPipeline(
 
     private fun getDiscardStatus(payload: EventPayload): DeliveryStatus? {
         return try {
-            // With no valid config cached, wait briefly for the fetch this event may have just
-            // started, so it is checked against the fresh rules. Not while the app is crashing:
-            // that send has its own short deadline and must not spend it waiting.
-            val crashing = payload.event?.deliveryStrategy == DeliveryStrategy.STORE_AND_SEND
-            val remoteConfig = if (crashing) {
-                remoteConfigState.peekRemoteConfig()
-            } else {
-                remoteConfigState.remoteConfigForDelivery()
-            }
+            // Only the config already cached is used: the fetch runs after delivery, so an
+            // error is never delayed by it. An error sent with no valid config is not discarded.
+            val remoteConfig = remoteConfigState.peekRemoteConfig()
             if (remoteConfig == null) {
                 return null
             }

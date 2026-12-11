@@ -1032,10 +1032,14 @@ class RemoteConfigBehaviourVerificationTest {
         val state: RemoteConfigState,
         val logger: CollectingLogger
     ) {
-        /** What the delivery pipeline does for every error: maybe refresh, then get the rules. */
+        /**
+         * What the delivery pipeline does for every error: the error is checked against the rules
+         * already cached, and only then may a refresh be scheduled. Returns those cached rules.
+         */
         fun error(): RemoteConfig? {
+            val rules = state.peekRemoteConfig()
             state.scheduleDownloadIfRequired()
-            return state.remoteConfigForDelivery()
+            return rules
         }
     }
 
@@ -1065,7 +1069,7 @@ class RemoteConfigBehaviourVerificationTest {
             taskService,
             clock,
             networkAvailable = { online },
-            firstFetchDelayMs = { 0L }
+            fetchDelayMs = { 0L }
         )
         return Device(store, state, logger)
     }

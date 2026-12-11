@@ -9,11 +9,8 @@ import com.bugsnag.android.internal.ImmutableConfig
 import com.bugsnag.android.internal.TaskType
 import java.util.Date
 import java.util.concurrent.Callable
-import java.util.concurrent.CancellationException
-import java.util.concurrent.ExecutionException
 import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.TimeoutException
 import kotlin.random.Random
 
 @Suppress("LongParameterList", "TooManyFunctions")
@@ -32,11 +29,12 @@ internal class RemoteConfigState(
      */
     networkAvailable: () -> Boolean = { true },
     /**
-     * How long a device that has never fetched waits before its first fetch. Many devices can hit
-     * their first error at the same moment (a release, or a crash that affects everyone), so a
-     * random delay spreads their first requests out instead of sending them all at once.
+     * How long a fetch waits before it is sent. Fetches are triggered by errors, and many devices
+     * can hit the same error at the same moment (a release, or a crash that affects everyone), so
+     * a random delay of up to [FETCH_JITTER_MAX_MS] spreads their requests out instead of sending
+     * them all at once.
      */
-    private val firstFetchDelayMs: () -> Long = { Random.Default.nextLong(0L, FIRST_FETCH_JITTER_MAX_MS + 1) },
+    private val fetchDelayMs: () -> Long = { Random.Default.nextLong(0L, FETCH_JITTER_MAX_MS + 1) },
 ) {
     /** Unknown connectivity counts as available, matching DefaultDelivery. */
     private val isNetworkAvailable: () -> Boolean = { runCatching(networkAvailable).getOrDefault(true) }
@@ -46,10 +44,6 @@ internal class RemoteConfigState(
     private val requestLock = Any()
     @Volatile
     private var inFlightRequest: Future<RemoteConfig?>? = null
-
-    /** True while [inFlightRequest] is a first fetch held back by its random delay. */
-    @Volatile
-    private var inFlightRequestDelayed: Boolean = false
 
     init {
         if (!enabled) {
@@ -121,23 +115,15 @@ internal class RemoteConfigState(
         // Schedule the download in background
         try {
             logger.d("Submitting remote config download task")
-            requestRemoteConfig(delayMs = if (isFirstFetch()) firstFetchDelay() else 0L)
+            requestRemoteConfig(delayMs = fetchDelay())
         } catch (ex: Exception) {
             logger.w("Failed to schedule remote config download", ex)
             clearInFlightRequest()
         }
     }
 
-    /**
-     * True when this device has never had a config and has no failed fetches on record. Both come
-     * from memory (loaded from disk when the store was created), so the calling thread does no I/O.
-     * A device in backoff needs no delay: its cooldown is already randomised.
-     */
-    private fun isFirstFetch(): Boolean =
-        store.cachedCurrentOrExpired() == null && store.failureCount() == 0
-
-    private fun firstFetchDelay(): Long =
-        runCatching(firstFetchDelayMs).getOrDefault(0L).coerceIn(0L, FIRST_FETCH_JITTER_MAX_MS)
+    private fun fetchDelay(): Long =
+        (fetchDelayOverrideMs ?: runCatching(fetchDelayMs).getOrDefault(0L)).coerceIn(0L, FETCH_JITTER_MAX_MS)
 
     /** A config is refreshed only once it has expired; there is no early refresh window. */
     private fun shouldRefresh(remoteConfig: RemoteConfig): Boolean = isExpired(remoteConfig)
@@ -199,50 +185,6 @@ internal class RemoteConfigState(
         }
     }
 
-    /**
-     * The config to apply to an event that is being delivered. When no valid config is cached but a
-     * fetch is in flight (usually the one this event has just started, after the cached config
-     * expired or a backoff ended), this waits up to [waitMs] for that fetch, so the event that
-     * triggers a refresh is checked against the fresh rules instead of always being sent.
-     *
-     * It never waits when a valid config is cached, when no fetch is running (offline, cooldown
-     * active, remote config disabled) or for a first fetch held back by its random delay (up to
-     * [FIRST_FETCH_JITTER_MAX_MS]). Called only on the delivery thread, never the main thread.
-     */
-    fun remoteConfigForDelivery(waitMs: Long = DELIVERY_WAIT_MS): RemoteConfig? {
-        if (!enabled) {
-            return null
-        }
-        val cached = store.current()
-        if (cached != null || waitMs <= 0L) {
-            return cached
-        }
-
-        val request = synchronized(requestLock) {
-            currentInFlightRequest()?.takeUnless { inFlightRequestDelayed }
-        }
-        if (request != null) {
-            awaitFetch(request, waitMs)
-        }
-        return store.current()
-    }
-
-    private fun awaitFetch(request: Future<RemoteConfig?>, waitMs: Long) {
-        logger.d("No valid remote config cached; waiting up to ${waitMs}ms for the in-flight fetch")
-        try {
-            request.get(waitMs, TimeUnit.MILLISECONDS)
-        } catch (ex: TimeoutException) {
-            logger.d("Remote config fetch did not finish within ${waitMs}ms; delivering without it", ex)
-        } catch (ex: InterruptedException) {
-            Thread.currentThread().interrupt()
-            logger.d("Interrupted while waiting for the remote config fetch; delivering without it", ex)
-        } catch (ex: ExecutionException) {
-            logger.w("Remote config fetch failed while an event waited for it", ex)
-        } catch (ex: CancellationException) {
-            logger.d("Remote config fetch was cancelled while an event waited for it", ex)
-        }
-    }
-
     fun peekRemoteConfig(): RemoteConfig? {
         if (!enabled) {
             return null
@@ -254,7 +196,7 @@ internal class RemoteConfigState(
     private fun isExpired(remoteConfig: RemoteConfig): Boolean =
         isRemoteConfigExpired(remoteConfig, clock)
 
-    /** @param delayMs how long the background task waits before fetching; only the first fetch waits. */
+    /** @param delayMs how long the background task waits before fetching. */
     private fun requestRemoteConfig(delayMs: Long = 0L): Future<RemoteConfig?> {
         currentInFlightRequest()?.let {
             logger.d("Reusing in-flight remote config request")
@@ -275,7 +217,6 @@ internal class RemoteConfigState(
             logger.d("Submitting remote config request task to the background executor")
             submitRemoteConfigRequest(delayMs).also {
                 inFlightRequest = it
-                inFlightRequestDelayed = delayMs > 0L
             }
         }
     }
@@ -286,7 +227,7 @@ internal class RemoteConfigState(
             Callable<RemoteConfig?> {
                 try {
                     // while waiting the request stays in flight, so other errors do not queue more
-                    if (waitBeforeFirstFetch(delayMs)) loadOrRequestRemoteConfig() else store.currentOrExpired()
+                    if (waitBeforeFetch(delayMs)) loadOrRequestRemoteConfig() else store.currentOrExpired()
                 } finally {
                     clearInFlightRequest()
                 }
@@ -295,17 +236,17 @@ internal class RemoteConfigState(
     }
 
     /** Returns false if the wait was interrupted (the SDK is shutting down), so no fetch is sent. */
-    private fun waitBeforeFirstFetch(delayMs: Long): Boolean {
+    private fun waitBeforeFetch(delayMs: Long): Boolean {
         if (delayMs <= 0L) {
             return true
         }
-        logger.i("Delaying first remote config fetch by ${delayMs}ms")
+        logger.i("Delaying remote config fetch by ${delayMs}ms")
         return try {
             Thread.sleep(delayMs)
             true
         } catch (ex: InterruptedException) {
             Thread.currentThread().interrupt()
-            logger.d("First remote config fetch delay was interrupted; skipping the fetch")
+            logger.d("Remote config fetch delay was interrupted; skipping the fetch")
             false
         }
     }
@@ -516,14 +457,17 @@ internal class RemoteConfigState(
     }
 
     internal companion object {
-        /**
-         * Longest an event being delivered waits for an in-flight fetch when no valid config is
-         * cached. Short, so one slow fetch only delays the event that started it a little.
-         */
-        const val DELIVERY_WAIT_MS = 2_000L
+        /** Upper bound of the random delay before each fetch. */
+        val FETCH_JITTER_MAX_MS = TimeUnit.SECONDS.toMillis(60)
 
-        /** Upper bound of the random delay before a device's first fetch. */
-        val FIRST_FETCH_JITTER_MAX_MS = TimeUnit.SECONDS.toMillis(10)
+        /**
+         * Test harness hook, used only by the end-to-end (Mazerunner) scenarios: when set, every
+         * fetch waits exactly this long instead of a random 0..[FETCH_JITTER_MAX_MS], so a
+         * scenario does not wait up to a minute for the config. Never set by the SDK itself.
+         */
+        @JvmStatic
+        @Volatile
+        var fetchDelayOverrideMs: Long? = null
 
         /** Retry delay ceiling after the first failed fetch (k = 0). */
         val BACKOFF_BASE_MS = TimeUnit.MINUTES.toMillis(15)

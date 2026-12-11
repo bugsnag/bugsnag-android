@@ -603,7 +603,7 @@ class RemoteConfigStateTest {
             mockNotifier,
             taskService,
             networkAvailable = networkAvailable,
-            firstFetchDelayMs = { 0L }
+            fetchDelayMs = { 0L }
         )
         return Triple(state, store, taskService)
     }
@@ -617,9 +617,9 @@ class RemoteConfigStateTest {
     }
 
     @Test
-    fun firstFetchIsDelayedWhenDeviceHasNeverFetched() {
+    fun fetchIsDelayedBeforeItIsSent() {
         val delays = AtomicInteger()
-        val state = stateForFirstFetch(delayMs = 200L, delays = delays)
+        val state = stateForDelayedFetch(delayMs = 200L, delays = delays)
 
         val startedAt = System.nanoTime()
         runScheduledDownload(state, mockBackgroundTaskService)
@@ -632,30 +632,47 @@ class RemoteConfigStateTest {
     }
 
     @Test
-    fun firstFetchIsNotDelayedWhenAConfigWasFetchedBefore() {
+    fun refreshOfAnExpiredConfigIsAlsoDelayed() {
         val delays = AtomicInteger()
         `when`(mockStore.cachedCurrentOrExpired()).thenReturn(createValidRemoteConfig("expired", Date(0)))
-        val state = stateForFirstFetch(delayMs = 5_000L, delays = delays)
+        val state = stateForDelayedFetch(delayMs = 5_000L, delays = delays)
 
         state.scheduleDownloadIfRequired()
 
-        assertEquals(0, delays.get())
+        assertEquals(1, delays.get())
     }
 
     @Test
-    fun firstFetchIsNotDelayedWhenFetchesHaveFailedBefore() {
+    fun fetchAfterEarlierFailuresIsAlsoDelayed() {
         val delays = AtomicInteger()
         `when`(mockStore.failureCount()).thenReturn(1)
-        val state = stateForFirstFetch(delayMs = 5_000L, delays = delays)
+        val state = stateForDelayedFetch(delayMs = 5_000L, delays = delays)
 
         state.scheduleDownloadIfRequired()
 
-        assertEquals(0, delays.get())
+        assertEquals(1, delays.get())
     }
 
     @Test
-    fun interruptedFirstFetchDelaySkipsTheFetch() {
-        val state = stateForFirstFetch(delayMs = 5_000L, delays = AtomicInteger())
+    fun fetchDelayIsCappedAtTheJitterMaximum() {
+        val state = stateForDelayedFetch(delayMs = Long.MAX_VALUE, delays = AtomicInteger())
+        state.scheduleDownloadIfRequired()
+        val task = ArgumentCaptor.forClass(Callable::class.java)
+        verify(mockBackgroundTaskService).submitTask(eq(TaskType.REMOTE_CONFIG), task.capture())
+
+        // a capped delay still waits (it is interrupted here), an uncapped one would overflow
+        val worker = Thread { runCatching { task.value.call() } }
+        worker.start()
+        Thread.sleep(100)
+        assertTrue("worker should be waiting out the delay", worker.isAlive)
+        worker.interrupt()
+        worker.join(2_000)
+        verify(mockStore, never()).withCrossProcessLock<RemoteConfig?>(any())
+    }
+
+    @Test
+    fun interruptedFetchDelaySkipsTheFetch() {
+        val state = stateForDelayedFetch(delayMs = 5_000L, delays = AtomicInteger())
         state.scheduleDownloadIfRequired()
         val task = ArgumentCaptor.forClass(Callable::class.java)
         verify(mockBackgroundTaskService).submitTask(eq(TaskType.REMOTE_CONFIG), task.capture())
@@ -672,12 +689,31 @@ class RemoteConfigStateTest {
     }
 
     @Test
-    fun firstFetchDelayDefaultsToAtMostTenSeconds() {
-        assertEquals(TimeUnit.SECONDS.toMillis(10), RemoteConfigState.FIRST_FETCH_JITTER_MAX_MS)
+    fun testHarnessOverrideReplacesTheRandomDelay() {
+        val delays = AtomicInteger()
+        RemoteConfigState.fetchDelayOverrideMs = 0L
+        try {
+            val state = stateForDelayedFetch(delayMs = 5_000L, delays = delays)
+
+            val startedAt = System.nanoTime()
+            runScheduledDownload(state, mockBackgroundTaskService)
+            val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt)
+
+            assertEquals("the random delay is not used", 0, delays.get())
+            assertTrue("fetch should start at once, took ${elapsedMs}ms", elapsedMs < 1_000L)
+            verify(mockStore).withCrossProcessLock<RemoteConfig?>(any())
+        } finally {
+            RemoteConfigState.fetchDelayOverrideMs = null
+        }
     }
 
-    /** A device with no cached config and no failures, whose first-fetch delay is [delayMs]. */
-    private fun stateForFirstFetch(delayMs: Long, delays: AtomicInteger): RemoteConfigState {
+    @Test
+    fun fetchDelayIsAtMostSixtySeconds() {
+        assertEquals(TimeUnit.SECONDS.toMillis(60), RemoteConfigState.FETCH_JITTER_MAX_MS)
+    }
+
+    /** A device with no valid config whose fetch delay is [delayMs]. */
+    private fun stateForDelayedFetch(delayMs: Long, delays: AtomicInteger): RemoteConfigState {
         `when`(mockStore.current()).thenReturn(null)
         `when`(mockStore.cachedCooldownUntil()).thenReturn(0L)
         `when`(mockBackgroundTaskService.submitTask(eq(TaskType.REMOTE_CONFIG), any(Callable::class.java)))
@@ -687,7 +723,7 @@ class RemoteConfigStateTest {
             mockConfig,
             mockNotifier,
             mockBackgroundTaskService,
-            firstFetchDelayMs = {
+            fetchDelayMs = {
                 delays.incrementAndGet()
                 delayMs
             }
