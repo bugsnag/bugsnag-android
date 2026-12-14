@@ -11,14 +11,19 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.mockito.Mock
+import org.mockito.Mockito.doAnswer
 import org.mockito.Mockito.mockConstruction
+import org.mockito.Mockito.times
 import org.mockito.Mockito.verify
 import org.mockito.Mockito.`when`
 import org.mockito.junit.MockitoJUnitRunner
 import java.io.ByteArrayInputStream
 import java.net.HttpURLConnection
+import java.net.SocketException
 import java.net.URL
 import java.util.Date
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 @RunWith(MockitoJUnitRunner::class)
 class RemoteConfigRequestTest {
@@ -534,7 +539,65 @@ class RemoteConfigRequestTest {
         assertNull(request.requestConfig())
     }
 
-    private fun createRequest(existingConfig: com.bugsnag.android.RemoteConfig? = null): RemoteConfigRequest {
+    /**
+     * Simulates a request that stalls (e.g. a TLS handshake that ignores the socket timeouts) and
+     * only unblocks when the connection is disconnected, as a real blocked socket read does.
+     * The request deadline must disconnect it, so requestConfig returns well before the socket
+     * timeouts could have fired.
+     */
+    @Test
+    fun requestDeadlineAbortsStalledRequest() {
+        val disconnected = CountDownLatch(1)
+        doAnswer { disconnected.countDown() }.`when`(mockConnection).disconnect()
+
+        val start = System.nanoTime()
+        val result = mockConstruction(URL::class.java) { mockUrl, _ ->
+            `when`(mockUrl.openConnection()).thenReturn(mockConnection)
+            `when`(mockConnection.responseCode).thenAnswer {
+                // block until disconnected, with a safety bound so a broken deadline fails the
+                // test instead of hanging it
+                if (disconnected.await(STALL_SAFETY_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                    throw SocketException("Socket closed")
+                }
+                HttpURLConnection.HTTP_OK
+            }
+        }.use {
+            createRequest(requestDeadlineMs = TEST_DEADLINE_MS).requestConfig()
+        }
+        val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)
+
+        assertNull(result)
+        assertTrue(
+            "stalled request took ${elapsedMs}ms; the deadline should have aborted it",
+            elapsedMs < RemoteConfigRequest.REQUEST_TIMEOUT_MS
+        )
+        // once by the deadline, once by the finally block of requestNewConfig
+        verify(mockConnection, times(2)).disconnect()
+    }
+
+    /**
+     * A request that completes before the deadline must cancel it, so the deadline never
+     * disconnects a later connection or runs for a request that has already finished.
+     */
+    @Test
+    fun requestDeadlineIsCancelledWhenRequestCompletes() {
+        val result = mockConstruction(URL::class.java) { mockUrl, _ ->
+            `when`(mockUrl.openConnection()).thenReturn(mockConnection)
+            `when`(mockConnection.responseCode).thenReturn(HttpURLConnection.HTTP_BAD_REQUEST)
+        }.use {
+            createRequest(requestDeadlineMs = TEST_DEADLINE_MS).requestConfig()
+        }
+        assertNull(result)
+
+        // wait past the deadline: had it not been cancelled it would disconnect again
+        Thread.sleep(TEST_DEADLINE_MS * 4)
+        verify(mockConnection, times(1)).disconnect()
+    }
+
+    private fun createRequest(
+        existingConfig: com.bugsnag.android.RemoteConfig? = null,
+        requestDeadlineMs: Long = RemoteConfigRequest.REQUEST_DEADLINE_MS
+    ): RemoteConfigRequest {
         return RemoteConfigRequest(
             baseUrl,
             apiKey,
@@ -544,7 +607,8 @@ class RemoteConfigRequestTest {
             releaseStage,
             packageName,
             existingConfig,
-            logger
+            logger,
+            requestDeadlineMs
         )
     }
 
@@ -616,5 +680,10 @@ class RemoteConfigRequestTest {
         val now = System.currentTimeMillis()
         val expectedExpiry = now + expectedOffsetMillis
         assertEquals(expectedExpiry.toDouble(), actualExpiryTime.toDouble(), 1000.0)
+    }
+
+    private companion object {
+        const val TEST_DEADLINE_MS = 200L
+        const val STALL_SAFETY_TIMEOUT_MS = 10_000L
     }
 }

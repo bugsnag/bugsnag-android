@@ -12,6 +12,8 @@ add_library(bugsnag-ndk-test SHARED
     cpp/test_breadcrumbs.c
     cpp/test_bsg_event.c
     cpp/test_featureflags.c
+    cpp/test_java_state.c
+    cpp/test_sync_state.c
     cpp/test_bsg_event.c
     cpp/UnwindTest.cpp
     cpp/parson/parson.h

@@ -2,6 +2,7 @@ LIBBUGSNAG_NDK {
 global:
     bugsnag_*;
     Java_*;
+    JNI_OnLoad;
     bsg_*;
     json_*;
     BSG_MIGRATOR_CURRENT_VERSION;
