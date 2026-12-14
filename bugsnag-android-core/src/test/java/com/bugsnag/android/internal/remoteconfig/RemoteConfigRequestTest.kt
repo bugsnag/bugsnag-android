@@ -17,6 +17,7 @@ import org.mockito.Mock
 import org.mockito.Mockito.doAnswer
 import org.mockito.Mockito.mockConstruction
 import org.mockito.Mockito.never
+import org.mockito.Mockito.timeout
 import org.mockito.Mockito.times
 import org.mockito.Mockito.verify
 import org.mockito.Mockito.`when`
@@ -951,6 +952,8 @@ class RemoteConfigRequestTest {
             RemoteConfigRequest.HEADER_BUGSNAG_DEVICE_ID,
             "device-id-123"
         )
+    }
+
     /**
      * Simulates a request that stalls (e.g. a TLS handshake that ignores the socket timeouts) and
      * only unblocks when the connection is disconnected, as a real blocked socket read does.
@@ -983,8 +986,9 @@ class RemoteConfigRequestTest {
             "stalled request took ${elapsedMs}ms; the deadline should have aborted it",
             elapsedMs < RemoteConfigRequest.REQUEST_TIMEOUT_MS
         )
-        // once by the deadline, once by the finally block of requestNewConfig
-        verify(mockConnection, times(2)).disconnect()
+        // once by the deadline, once by the finally block of the abandoned worker; the worker
+        // finishes on its own thread after requestConfig returns, so wait for it
+        verify(mockConnection, timeout(STALL_SAFETY_TIMEOUT_MS).times(2)).disconnect()
     }
 
     /**
@@ -1009,7 +1013,7 @@ class RemoteConfigRequestTest {
     private fun createRequest(
         existingConfig: com.bugsnag.android.RemoteConfig? = null,
         deviceId: String? = null,
-        endpoint: String = baseUrl
+        endpoint: String = baseUrl,
         requestDeadlineMs: Long = RemoteConfigRequest.REQUEST_DEADLINE_MS
     ): RemoteConfigRequest {
         return RemoteConfigRequest(
@@ -1022,8 +1026,8 @@ class RemoteConfigRequestTest {
             packageName,
             existingConfig,
             logger,
-            deviceId = deviceId
-            requestDeadlineMs
+            deviceId = deviceId,
+            requestDeadlineMs = requestDeadlineMs
         )
     }
 
