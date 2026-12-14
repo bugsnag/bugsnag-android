@@ -18,11 +18,16 @@ TEST test_last_run_info_serialization(void) {
   bsg_environment *env = calloc(1, sizeof(bsg_environment));
   strcpy(env->last_run_info_path, SERIALIZE_TEST_FILE);
   
-  // update LastRunInfo with defaults
+  // a crash after the launch period breaks the streak of launch crashes
   env->next_event.app.is_launching = false;
   env->consecutive_launch_crashes = 1;
   bsg_update_next_run_info(env);
-  ASSERT_STR_EQ("consecutiveLaunchCrashes=1\ncrashed=true\ncrashedDuringLaunch=false\0", env->next_last_run_info);
+  ASSERT_STR_EQ("consecutiveLaunchCrashes=0\ncrashed=true\ncrashedDuringLaunch=false\0", env->next_last_run_info);
+
+  // even after several launch crashes in a row
+  env->consecutive_launch_crashes = 5;
+  bsg_update_next_run_info(env);
+  ASSERT_STR_EQ("consecutiveLaunchCrashes=0\ncrashed=true\ncrashedDuringLaunch=false\0", env->next_last_run_info);
 
   // update LastRunInfo with consecutive crashes
   env->next_event.app.is_launching = true;
