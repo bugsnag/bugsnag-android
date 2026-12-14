@@ -1,9 +1,18 @@
 # Changelog
 
-## TBD
+## 6.29.0 (2026-12-14)
+
+### Enhancements
+
+* **Remote Config**: Made Remote Config fetching more reliable and lighter on the network. A fetch now happens only after an error is delivered, never at startup, after a crash or on process kill, and starts after a random delay of up to 10 seconds. Fetches are skipped while the device is offline, while the cached config is still valid, or while another fetch is in progress. A failed request backs off with jittered exponential delays, capped at 24 hours, and honours the server's `Retry-After` header. Expiry and cooldowns are timed with the device's uptime clock, so changes to the device clock no longer affect them. The cache is kept separately for each API key, release stage and endpoint, and is written atomically. [#2479](https://github.com/bugsnag/bugsnag-android/pull/2479)
 
 ### Bug Fixes
 
+* **Remote Config**: A response without an `ETag`, or with a missing or zero `max-age`, is now treated as a failed fetch, and a `304 Not Modified` response renews the cached config. If a response can't be parsed, the cached config is kept and invalid rules are dropped. Launch crashes and native crashes that are sent from disk on the next launch now have Remote Config discard rules applied correctly. [#2479](https://github.com/bugsnag/bugsnag-android/pull/2479)
+* **NDK**: Fixed a `SIGSEGV` when the app starts in direct boot mode. [#2473](https://github.com/bugsnag/bugsnag-android/pull/2473)
+* **NDK**: The native state lock is no longer held while Java state is synced to native, which could cause ANRs at startup. [#2470](https://github.com/bugsnag/bugsnag-android/pull/2470)
+* **NDK**: When syncing state to native fails and is retried, the last retry no longer overwrites newer values set through the API with stale ones (for example `isLaunching` or the app version). An unknown free disk space is now reported as `null`, and `durationInForeground` is kept. [#2477](https://github.com/bugsnag/bugsnag-android/pull/2477)
+* `consecutiveLaunchCrashes` is now reset when the app crashes after it has finished launching. [#2474](https://github.com/bugsnag/bugsnag-android/pull/2474)
 * Corrected the warning logged when an `OnErrorCallback` throws an exception, which previously named `OnBreadcrumbCallback`. [#2464](https://github.com/bugsnag/bugsnag-android/issues/2464)
 
 ## 6.28.1 (2026-11-05)
