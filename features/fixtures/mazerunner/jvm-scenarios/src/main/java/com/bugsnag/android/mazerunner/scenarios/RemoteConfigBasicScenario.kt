@@ -8,6 +8,7 @@ import com.bugsnag.android.DeliveryParams
 import com.bugsnag.android.DeliveryStatus
 import com.bugsnag.android.EndpointConfiguration
 import com.bugsnag.android.EventPayload
+import com.bugsnag.android.JavaHooks
 import com.bugsnag.android.Session
 import com.bugsnag.android.createDefaultDelivery
 import com.bugsnag.android.mazerunner.CiLog
@@ -29,12 +30,22 @@ class RemoteConfigBasicScenario(
 ) : Scenario(config, context, eventMetadata) {
 
     companion object {
-        private const val TIMEOUT_SECONDS = 10L
+        /**
+         * Covers the config request. The SDK's random 0-60 s delay before each fetch is turned
+         * off for this scenario (see init), so the fetch starts as soon as an error is handled.
+         */
+        private const val TIMEOUT_SECONDS = 25L
         private const val UNHANDLED_DELAY_MS = 2000L
         private const val REMOTE_CONFIG_POLL_INTERVAL_MS = 100L
         private const val REMOTE_CONFIG_LOAD_DELAY_MS = 1000L
         private const val READ_RETRY_COUNT = 2
         private const val RETRY_SLEEP_MS = 100L
+
+        /**
+         * Remote config is only fetched when an error is delivered, so the scenario primes the
+         * cache with an error that is dropped by an onSend callback and never reaches the server.
+         */
+        private const val PRIMING_ERROR_MESSAGE = "RemoteConfigBasicScenario remote config priming"
     }
 
     private val handledEventSeen = AtomicBoolean(false)
@@ -43,7 +54,14 @@ class RemoteConfigBasicScenario(
     private val waitForAllDiscardRule = eventMetadata == "await-all-discard-rule"
 
     init {
+        // no random delay before remote config fetches, so the scenario stays fast and reliable
+        JavaHooks.setRemoteConfigFetchDelay(0L)
+
         config.addOnSend { event ->
+            if (event.errors.firstOrNull()?.errorMessage == PRIMING_ERROR_MESSAGE) {
+                return@addOnSend false
+            }
+
             if (!event.isUnhandled && handledEventSeen.compareAndSet(false, true)) {
                 mazerunnerHttpClient?.postLog(
                     LogLevel.INFO,
@@ -111,6 +129,8 @@ class RemoteConfigBasicScenario(
             remoteConfigLoaded.countDown()
             return
         }
+
+        Bugsnag.notify(RuntimeException(PRIMING_ERROR_MESSAGE))
 
         Thread(
             {

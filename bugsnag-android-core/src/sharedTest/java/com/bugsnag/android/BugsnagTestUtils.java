@@ -19,7 +19,10 @@ import java.util.Comparator;
 import java.util.Date;
 import java.util.HashMap;
 
-final class BugsnagTestUtils {
+public final class BugsnagTestUtils {
+
+    /** The fake API key used by test configurations. */
+    public static final String TEST_API_KEY = "5d1ec5bd39a74caa1267142706a7fb21";
 
     static HashMap<String, Object> runtimeVersions = new HashMap<>();
 
@@ -29,7 +32,7 @@ final class BugsnagTestUtils {
     }
 
     static Configuration generateConfiguration() {
-        Configuration configuration = new Configuration("5d1ec5bd39a74caa1267142706a7fb21");
+        Configuration configuration = new Configuration(TEST_API_KEY);
         configuration.setDelivery(generateDelivery());
         configuration.setLogger(NoopLogger.INSTANCE);
         try {
@@ -42,7 +45,7 @@ final class BugsnagTestUtils {
     }
 
     static Configuration generateConfiguration(File dir) {
-        Configuration configuration = new Configuration("5d1ec5bd39a74caa1267142706a7fb21");
+        Configuration configuration = new Configuration(TEST_API_KEY);
         configuration.setDelivery(generateDelivery());
         configuration.setLogger(NoopLogger.INSTANCE);
         configuration.setPersistenceDirectory(dir);
@@ -116,6 +119,9 @@ final class BugsnagTestUtils {
                 92340255592L, "portrait", new Date(0));
     }
 
+    /**
+     * A delivery that reports every payload as delivered without sending it.
+     */
     public static Delivery generateDelivery() {
         return new Delivery() {
             @NonNull
@@ -170,7 +176,7 @@ final class BugsnagTestUtils {
     }
 
     static Client generateClient() {
-        return generateClient(new Configuration("5d1ec5bd39a74caa1267142706a7fb21"));
+        return generateClient(new Configuration(TEST_API_KEY));
     }
 
     static Comparator<FeatureFlag> featureFlagComparator() {
