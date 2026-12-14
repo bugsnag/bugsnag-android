@@ -2,33 +2,34 @@ package com.bugsnag.android.internal
 
 import com.bugsnag.android.CallbackState
 import com.bugsnag.android.DeliveryStatus
-import com.bugsnag.android.ErrorType
 import com.bugsnag.android.EventPayload
-import com.bugsnag.android.RemoteConfig
 import com.bugsnag.android.internal.remoteconfig.RemoteConfigState
-import java.util.concurrent.TimeUnit
 
 internal class DeliveryPipeline(
     val onSendCallbackState: CallbackState,
     val remoteConfigState: RemoteConfigState,
     val config: ImmutableConfig,
 ) {
-    companion object {
-        private const val REMOTE_CONFIG_FETCH_TIMEOUT_SECONDS = 5L
-    }
-
     fun deliverEventPayload(payload: EventPayload): DeliveryStatus? {
-        if (!retainPayload(payload)) {
-            return null
-        }
+        try {
+            if (!retainPayload(payload)) {
+                return null
+            }
 
-        getDiscardStatus(payload)?.let {
-            return it
-        }
+            getDiscardStatus(payload)?.let {
+                return it
+            }
 
-        val deliveryParams = config.getErrorApiDeliveryParams(payload)
-        val delivery = config.delivery
-        return delivery.deliver(payload, deliveryParams)
+            val deliveryParams = config.getErrorApiDeliveryParams(payload)
+            val delivery = config.delivery
+            return delivery.deliver(payload, deliveryParams)
+        } finally {
+            // Remote config is only fetched in response to an error, and only once that error has
+            // been handled (sent, discarded or dropped by an OnSendCallback): an error never waits
+            // for a fetch. Scheduling never blocks: it is skipped when the cached config is fresh,
+            // a cooldown is active, there is no network or a fetch is already in flight.
+            scheduleRemoteConfigRefresh()
+        }
     }
 
     private fun retainPayload(payload: EventPayload): Boolean {
@@ -47,7 +48,9 @@ internal class DeliveryPipeline(
 
     private fun getDiscardStatus(payload: EventPayload): DeliveryStatus? {
         return try {
-            val remoteConfig = getRemoteConfig(payload)
+            // Only the config already cached is used: the fetch runs after delivery, so an
+            // error is never delayed by it. An error sent with no valid config is not discarded.
+            val remoteConfig = remoteConfigState.peekRemoteConfig()
             if (remoteConfig == null) {
                 return null
             }
@@ -68,22 +71,11 @@ internal class DeliveryPipeline(
         }
     }
 
-    private fun isTimeSensitive(payload: EventPayload): Boolean {
-        // Fast paths that avoid full JSON parsing where possible.
-        // C errors and launch crashes are always time-sensitive.
-        return payload.isLaunchCrash || payload.getErrorTypes().contains(ErrorType.C)
-    }
-
-    private fun getRemoteConfig(payload: EventPayload): RemoteConfig? {
-        // Delivery should not block on remote-config downloads, as these reports can be
-        // time-sensitive (for example, app hangs and ANRs). Use the latest cached snapshot and
-        // let the background scheduler refresh it independently.
-        if (isTimeSensitive(payload)) {
-            return remoteConfigState.peekRemoteConfig()
+    private fun scheduleRemoteConfigRefresh() {
+        try {
+            remoteConfigState.scheduleDownloadIfRequired()
+        } catch (_: Exception) {
+            // remote config must never prevent delivery
         }
-
-        // For non-time-sensitive events, we can wait briefly for a fresh config
-        // if the cached one is expired or missing.
-        return remoteConfigState.getRemoteConfig(REMOTE_CONFIG_FETCH_TIMEOUT_SECONDS, TimeUnit.SECONDS)
     }
 }

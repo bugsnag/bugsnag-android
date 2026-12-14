@@ -4,6 +4,7 @@ import com.bugsnag.android.Client;
 import com.bugsnag.android.Event;
 import com.bugsnag.android.EventStore;
 import com.bugsnag.android.internal.ImmutableConfig;
+import com.bugsnag.android.internal.remoteconfig.RemoteConfigState;
 
 import androidx.annotation.NonNull;
 
@@ -83,5 +84,13 @@ public class JavaHooks {
     @NonNull
     public static void writeErrorToStore(Client client, Event event) {
         client.getEventStore().write(event);
+    }
+
+    /**
+     * Makes every remote config fetch wait exactly {@code delayMs} instead of the SDK's random
+     * 0-60 s delay, so scenarios get the config promptly. Pass {@code null} to restore the default.
+     */
+    public static void setRemoteConfigFetchDelay(Long delayMs) {
+        RemoteConfigState.setFetchDelayOverrideMs(delayMs);
     }
 }

@@ -1,5 +1,15 @@
 # Changelog
 
+## 6.29.0 (2026-12-14)
+
+### Enhancements
+
+* **Remote Config**: Made Remote Config fetching more reliable and lighter on the network. A fetch now happens only after an error is delivered, never at startup, after a crash or on process kill, and starts after a random delay of up to 10 seconds. Fetches are skipped while the device is offline, while the cached config is still valid, or while another fetch is in progress. A failed request backs off with jittered exponential delays, capped at 24 hours, and honours the server's `Retry-After` header. Expiry and cooldowns are timed with the device's uptime clock, so changes to the device clock no longer affect them. The cache is kept separately for each API key, release stage and endpoint, and is written atomically. [#2479](https://github.com/bugsnag/bugsnag-android/pull/2479)
+
+### Bug Fixes
+
+* **Remote Config**: A response without an `ETag`, or with a missing or zero `max-age`, is now treated as a failed fetch, and a `304 Not Modified` response renews the cached config. If a response can't be parsed, the cached config is kept and invalid rules are dropped. Launch crashes and native crashes that are sent from disk on the next launch now have Remote Config discard rules applied correctly. [#2479](https://github.com/bugsnag/bugsnag-android/pull/2479)
+
 ## 6.28.2 (2026-12-09)
 
 ### Bug Fixes
