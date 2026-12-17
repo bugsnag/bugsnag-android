@@ -66,10 +66,10 @@ private const val THREAD_POOL_SIZE = 1
 private const val KEEP_ALIVE_SECS = 30L
 private const val TASK_QUEUE_SIZE = 128
 
-private class TaskTypeThread(runnable: Runnable, name: String, val taskType: TaskType) :
+private class TaskTypeThread(runnable: Runnable, name: String, val type: TaskType) :
     JThread(runnable, name)
 
-internal val JThread.taskType get() = (this as? TaskTypeThread)?.taskType
+internal val JThread.taskType get() = (this as? TaskTypeThread)?.type
 
 internal fun createExecutor(name: String, type: TaskType, keepAlive: Boolean): ExecutorService {
     val queue: BlockingQueue<Runnable> = LinkedBlockingQueue(TASK_QUEUE_SIZE)

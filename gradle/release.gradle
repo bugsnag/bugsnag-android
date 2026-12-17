@@ -1,8 +1,9 @@
 apply plugin: "maven-publish"
 apply plugin: "signing"
 
-String pomName = project.getProperties().get("pomName")
-archivesBaseName = project.getProperties().get("artefactId")
+String pomName = project.findProperty("pomName")
+String artefactId = project.findProperty("artefactId")
+base.archivesName = artefactId
 version = "${project.VERSION_NAME}"
 group = "${project.GROUP}"
 
@@ -24,7 +25,7 @@ project.afterEvaluate {
             SDK(MavenPublication) {
                 from components.release
                 groupId = "com.bugsnag"
-                artifactId = archivesBaseName
+                artifactId = artefactId
                 version = version
 
                 pom {

@@ -302,7 +302,7 @@ internal class DeviceDataCollector(
         }
 
         return try {
-            @Suppress("PrivateApi")
+            @Suppress("PrivateApi", "DiscouragedPrivateApi")
             AndroidProcess::class.java.getDeclaredMethod("getFreeMemory").invoke(null) as Long?
         } catch (e: Throwable) {
             null
@@ -337,7 +337,7 @@ internal class DeviceDataCollector(
 
         // we try falling back to a reflective API
         return runCatching {
-            @Suppress("PrivateApi")
+            @Suppress("PrivateApi", "DiscouragedPrivateApi")
             AndroidProcess::class.java.getDeclaredMethod("getTotalMemory").invoke(null) as Long?
         }.getOrNull()
     }

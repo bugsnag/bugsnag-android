@@ -7,13 +7,16 @@ pluginManagement {
 }
 
 plugins {
-    id("com.gradle.enterprise") version "3.5"
+    id("com.gradle.develocity") version "4.6.1"
 }
 
-gradleEnterprise {
+develocity {
     buildScan {
-        termsOfServiceUrl = "https://gradle.com/terms-of-service"
-        termsOfServiceAgree = "yes"
+        termsOfUseUrl = "https://gradle.com/help/legal-terms-of-use"
+        termsOfUseAgree = "yes"
+        // Develocity publishes every build by default; only publish when --scan is passed,
+        // matching the behaviour of the old Gradle Enterprise plugin.
+        publishing.onlyIf { false }
     }
 }
 

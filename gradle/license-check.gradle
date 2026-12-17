@@ -1,7 +1,7 @@
 // license checking
 license {
-    header rootProject.file('LICENSE')
-    ignoreFailures true
+    header = rootProject.file('LICENSE')
+    ignoreFailures = true
 }
 downloadLicenses {
     dependencyConfiguration = "api"

@@ -44,11 +44,10 @@ android {
         targetCompatibility = Versions.java
     }
 
-    kotlinOptions {
-        jvmTarget = Versions.java.toString()
-    }
-
     testOptions {
+        // AGP 9 defaults the test APK targetSdk to compileSdk; keep the AGP 8 default (minSdk)
+        targetSdk = libs.versions.android.minSdk.get().toInt()
+
         unitTests {
             isReturnDefaultValues = true
         }

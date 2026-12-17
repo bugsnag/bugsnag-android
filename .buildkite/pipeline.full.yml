@@ -267,6 +267,7 @@ steps:
       - "ANDROID_14"
       - "ANDROID_15"
       - "ANDROID_16"
+      - "ANDROID_17"
     depends_on: "fixture-r21"
     timeout_in_minutes: 70
     plugins:
@@ -359,6 +360,7 @@ steps:
       - "ANDROID_14"
       - "ANDROID_15"
       - "ANDROID_16"
+      - "ANDROID_17"
     depends_on: "fixture-r21"
     timeout_in_minutes: 60
     plugins:
@@ -451,6 +453,7 @@ steps:
       - "ANDROID_14"
       - "ANDROID_15"
       - "ANDROID_16"
+      - "ANDROID_17"
     depends_on: "fixture-r28"
     timeout_in_minutes: 90
     plugins:
@@ -543,6 +546,7 @@ steps:
       - "ANDROID_14"
       - "ANDROID_15"
       - "ANDROID_16"
+      - "ANDROID_17"
     depends_on: "fixture-r28"
     timeout_in_minutes: 90
     plugins:
