@@ -147,8 +147,9 @@ void bsg_unwinder_refresh(void) {
     auto old_unwinder = crash_time_unwinder;
     crash_time_unwinder = new_uwinder;
 
+    // old_unwinder is null if bsg_unwinder_init failed to parse the maps, and
     // don't destroy an unwinder that is currently in use
-    if (!std::atomic_load(&unwinding_crash_stack)) {
+    if (old_unwinder != nullptr && !std::atomic_load(&unwinding_crash_stack)) {
       delete old_unwinder->GetMaps();
       delete old_unwinder;
     }

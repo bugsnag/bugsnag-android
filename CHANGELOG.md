@@ -1,5 +1,11 @@
 # Changelog
 
+## TBD
+
+### Bug Fixes
+
+* **NDK**: Fixed a native crash (SIGSEGV) when the launch period ended if `/proc/self/maps` could not be parsed while the NDK plugin was being installed. [#2482](https://github.com/bugsnag/bugsnag-android/issues/2482)
+
 ## 6.29.0 (2026-12-14)
 
 ### Enhancements
